@@ -16,12 +16,14 @@ from custom_components.span_panel.const import (
     DEFAULT_SPIKE_THRESHOLD_PCT,
     DEFAULT_WINDOW_DURATION_M,
     DOMAIN,
-    ENABLE_CURRENT_MONITORING,
     EVENT_CURRENT_ALERT,
 )
 from homeassistant.core import CoreState
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import device_registry as dr
 
+from custom_components.span_panel.alert_dispatcher import format_notification
+from custom_components.span_panel.package_rating_manager import PackageRatingManager
 from custom_components.span_panel.current_monitor import CurrentMonitor
 from custom_components.span_panel.curation import CurationOverlay
 from custom_components.span_panel.options import (
@@ -36,11 +38,16 @@ from custom_components.span_panel.services import _async_register_monitoring_ser
 from span_panel_api import SpanPanelSnapshot
 from tests.factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory, pv_binding_for
 
+# A monitor saves its overrides through Core's own `Store`, which reaches the
+# disk through `hass.async_add_executor_job`, and a mock `hass` from `_make_hass`
+# cannot run one. The harness's in-memory storage stands in for the disk, so a
+# test that changes an override need not take a `hass` of its own.
+pytestmark = pytest.mark.usefixtures("hass_storage")
+
 
 def _make_options(**overrides):
     """Create options dict with monitoring enabled and defaults."""
     opts = {
-        ENABLE_CURRENT_MONITORING: True,
         CONTINUOUS_THRESHOLD_PCT: DEFAULT_CONTINUOUS_THRESHOLD_PCT,
         SPIKE_THRESHOLD_PCT: DEFAULT_SPIKE_THRESHOLD_PCT,
         WINDOW_DURATION_M: DEFAULT_WINDOW_DURATION_M,
@@ -52,13 +59,18 @@ def _make_options(**overrides):
 
 
 def _make_monitor(hass, options=None, entry_id="test_entry"):
-    """Create a CurrentMonitor with mocked hass and entry."""
+    """Create a CurrentMonitor with mocked hass and entry, built holding a panel with no circuits.
+
+    So a test's circuits reach the monitor with its first `process_snapshot`.
+    """
     if options is None:
         options = _make_options()
     entry = MagicMock()
     entry.entry_id = entry_id
     entry.options = options
-    return CurrentMonitor(hass, entry)
+    return CurrentMonitor(
+        hass, entry, PackageRatingManager(hass, entry), SpanPanelSnapshotFactory.create()
+    )
 
 
 def _run_coro(coro):
@@ -94,6 +106,9 @@ def _make_hass():
     hass.states = MagicMock()
     hass.states.get = MagicMock(return_value=None)
     hass.async_create_task = MagicMock(side_effect=_run_coro)
+    # Its device registry holds no device, as before a panel's entities register
+    # theirs, so an alert names each circuit by the name its device will be given.
+    dr.async_get(hass).async_get_child_device_by_identifier.return_value = None
     return hass
 
 
@@ -489,6 +504,16 @@ def _registry_holding(
         yield
 
 
+_SERVICE = "span_panel.set_circuit_threshold"
+
+
+def _panel_of(*circuit_ids: str) -> SpanPanelSnapshot:
+    """Return a panel holding these circuits and nothing else of note."""
+    return SpanPanelSnapshotFactory.create(
+        circuits={cid: SpanCircuitSnapshotFactory.create(circuit_id=cid) for cid in circuit_ids}
+    )
+
+
 class TestCircuitEntityResolution:
     """A threshold set through a circuit's entity lands on the circuit the panel names."""
 
@@ -510,7 +535,7 @@ class TestCircuitEntityResolution:
 
         with _registry_holding("span_nt-0000-test1_c-12_current"):
             circuit_id = monitor.resolve_entity_to_circuit_id(
-                "sensor.c_12_current", snapshot.circuits.keys()
+                "sensor.c_12_current", snapshot, service=_SERVICE
             )
         assert circuit_id == "c-12"
 
@@ -526,7 +551,12 @@ class TestCircuitEntityResolution:
         monitor = _make_monitor(hass)
 
         with _registry_holding("span_nt-0000-test1_b-7_power"):
-            assert monitor.resolve_entity_to_circuit_id("sensor.b_7_power", {"b-7"}) == "b-7"
+            assert (
+                monitor.resolve_entity_to_circuit_id(
+                    "sensor.b_7_power", _panel_of("b-7"), service=_SERVICE
+                )
+                == "b-7"
+            )
 
     def test_with_no_known_ids_the_input_is_taken_as_a_circuit_id(self):
         """Nothing is guessed from the shape of the unique id."""
@@ -534,9 +564,9 @@ class TestCircuitEntityResolution:
         monitor = _make_monitor(hass)
 
         with _registry_holding("span_nt-0000-test1_0123456789abcdef0123456789abcdef_power"):
-            assert monitor.resolve_entity_to_circuit_id("sensor.kitchen_power", ()) == (
-                "sensor.kitchen_power"
-            )
+            assert monitor.resolve_entity_to_circuit_id(
+                "sensor.kitchen_power", _panel_of(), service=_SERVICE
+            ) == "sensor.kitchen_power"
 
     def test_a_departed_circuit_with_an_override_still_resolves(self):
         """An orphaned entity reaches the override stored for its circuit, so it can be cleared."""
@@ -545,7 +575,9 @@ class TestCircuitEntityResolution:
         monitor.set_circuit_override("b-7", {SPIKE_THRESHOLD_PCT: 90})
 
         with _registry_holding("span_nt-0000-test1_b-7_power"):
-            circuit_id = monitor.resolve_entity_to_circuit_id("sensor.b_7_power", {"c-1"})
+            circuit_id = monitor.resolve_entity_to_circuit_id(
+                "sensor.b_7_power", _panel_of("c-1"), service=_SERVICE
+            )
         assert circuit_id == "b-7"
 
         monitor.clear_circuit_override(circuit_id)
@@ -563,32 +595,44 @@ class TestCircuitEntityResolution:
         with patch(
             "custom_components.span_panel.current_monitor.er.async_get", return_value=registry
         ):
-            assert monitor.resolve_entity_to_circuit_id("sensor.some_template", {"c-1"}) == (
-                "sensor.some_template"
-            )
+            assert monitor.resolve_entity_to_circuit_id(
+                "sensor.some_template", _panel_of("c-1"), service=_SERVICE
+            ) == "sensor.some_template"
 
 
 def _monitoring_handlers(hass: MagicMock) -> dict[str, Any]:
-    """Register the monitoring services on a mock hass and return the handlers by name."""
+    """Register the monitoring services on a mock hass and return the handlers by name.
+
+    The handlers themselves: the writes' administrator check is Core's wrapper,
+    which a mock hass cannot run, and `test_service_admin_rule` covers it.
+    """
     handlers: dict[str, Any] = {}
 
     def _register(_domain: str, service: str, handler: Any, **_kwargs: Any) -> None:
         handlers[service] = handler
 
+    def _register_admin(_hass: object, domain: str, service: str, handler: Any, **kwargs: Any) -> None:
+        _register(domain, service, handler, **kwargs)
+
     hass.services.async_register = MagicMock(side_effect=_register)
-    _async_register_monitoring_services(hass)
+    with patch(
+        "custom_components.span_panel.services.async_register_admin_service",
+        side_effect=_register_admin,
+    ):
+        _async_register_monitoring_services(hass)
     return handlers
 
 
 def _panel_with_a_fresh_monitor(
     hass: MagicMock, entry_id: str, *circuit_ids: str
 ) -> tuple[MagicMock, CurrentMonitor, SpanPanelSnapshot]:
-    """Return a loaded panel's entry and monitor as setup leaves them: created, fed nothing yet.
+    """Return a loaded panel's entry and monitor as setup leaves them: holding, not judging.
 
-    The coordinator already holds the first refresh's snapshot, which is what a
-    threshold service resolves against; the monitor sees its first snapshot only
-    on the next push. Every circuit and the upstream L1 leg draw 90% of their
-    rating, under the global spike threshold of 100% and at an override of 90%.
+    The coordinator holds the first refresh's snapshot, which is what a
+    threshold service resolves against and what the monitor was built holding;
+    the monitor judges a snapshot first on the next push. Every circuit and the
+    upstream L1 leg draw 90% of their rating, under the global spike threshold
+    of 100% and at an override of 90%.
     """
     snapshot = SpanPanelSnapshotFactory.create(
         circuits={
@@ -606,9 +650,11 @@ def _panel_with_a_fresh_monitor(
     entry = MagicMock()
     entry.entry_id = entry_id
     entry.options = _make_options(**{SPIKE_THRESHOLD_PCT: 100})
-    monitor = CurrentMonitor(hass, entry)
+    ratings = PackageRatingManager(hass, entry)
+    monitor = CurrentMonitor(hass, entry, ratings, snapshot)
     coordinator = MagicMock()
     coordinator.data = snapshot
+    coordinator.package_rating_manager = ratings
     coordinator.current_monitor = monitor
     entry.runtime_data = SpanPanelRuntimeData(
         coordinator=coordinator,
@@ -621,8 +667,16 @@ def _panel_with_a_fresh_monitor(
 
 
 def _loaded(hass: MagicMock, *entries: MagicMock) -> None:
-    """Make these the loaded entries, in this order: the first is the old default panel."""
+    """Make these the loaded entries, in this order: the first is the old default panel.
+
+    They are the SPAN Panel entries Home Assistant holds too, so a call naming
+    one finds it, and a call naming any other id names no panel.
+    """
+    for entry in entries:
+        entry.domain = DOMAIN
+    by_id = {entry.entry_id: entry for entry in entries}
     hass.config_entries.async_loaded_entries = MagicMock(return_value=list(entries))
+    hass.config_entries.async_get_entry = MagicMock(side_effect=by_id.get)
 
 
 def _call(**data: Any) -> MagicMock:
@@ -632,7 +686,7 @@ def _call(**data: Any) -> MagicMock:
 
 
 class TestThresholdServicesBeforeTheFirstPush:
-    """Right after setup the monitor has seen no snapshot, and a threshold still lands on its circuit."""
+    """Before the first judgement after setup, a threshold still lands on its circuit."""
 
     async def test_a_threshold_set_before_the_first_push_applies_to_its_circuit(self):
         hass = _make_hass()
@@ -676,7 +730,10 @@ class TestThresholdServicesBeforeTheFirstPush:
         assert "gone" not in monitor._circuit_overrides
 
     async def test_an_entity_whose_panel_is_not_loaded_says_so(self):
-        """Not that monitoring is off: nothing about monitoring was read."""
+        """Not that monitoring is off: nothing about monitoring was read.
+
+        Said as every monitoring service says it, which the card waits on.
+        """
         hass = _make_hass()
         entry, _monitor, _snapshot = _panel_with_a_fresh_monitor(hass, "panel_a", "c-1")
         _loaded(hass, entry)
@@ -688,8 +745,54 @@ class TestThresholdServicesBeforeTheFirstPush:
         ):
             await handlers["clear_circuit_threshold"](_call(circuit_id="sensor.b_c_1_current"))
 
-        assert raised.value.translation_key == "favorite_panel_not_loaded"
-        assert raised.value.translation_placeholders == {"entity_id": "sensor.b_c_1_current"}
+        assert raised.value.translation_key == "monitoring_panel_not_loaded"
+
+
+def _drawing(current_a: float) -> SpanPanelSnapshot:
+    """A panel whose one 20 A circuit draws `current_a`."""
+    return SpanPanelSnapshotFactory.create(
+        circuits={
+            "c-1": SpanCircuitSnapshotFactory.create(
+                circuit_id="c-1", name="c-1", current_a=current_a, breaker_rating_a=20.0
+            )
+        }
+    )
+
+
+class TestSwitchingMonitoringOn:
+    """`set_global_monitoring` with `enabled` starts a monitor and judges the panel at once."""
+
+    async def test_it_judges_the_snapshot_the_coordinator_holds_once_the_store_has_loaded(self):
+        """A push that lands while the store loads is the snapshot judged, not the one before it."""
+        hass = _make_hass()
+        before, pushed = _drawing(5.0), _drawing(40.0)
+        entry = MagicMock()
+        entry.entry_id = "panel_a"
+        entry.options = _make_options()
+        coordinator = MagicMock()
+        coordinator.data = before
+        coordinator.package_rating_manager = PackageRatingManager(hass, entry)
+        coordinator.current_monitor = None
+        entry.runtime_data = SpanPanelRuntimeData(
+            coordinator=coordinator,
+            panel_device_id="panel_a-device",
+            curation=CurationOverlay.empty(),
+            pv_binding=pv_binding_for(before),
+            setup_snapshot=before,
+        )
+        _loaded(hass, entry)
+        handlers = _monitoring_handlers(hass)
+        start = CurrentMonitor.async_start
+
+        async def start_while_the_panel_pushes(monitor: CurrentMonitor) -> None:
+            await start(monitor)
+            coordinator.data = pushed
+
+        with patch.object(CurrentMonitor, "async_start", start_while_the_panel_pushes):
+            await handlers["set_global_monitoring"](_call(enabled=True))
+
+        state = coordinator.current_monitor.get_circuit_state("c-1")
+        assert state is not None and state.last_current_a == 40.0
 
 
 class TestThresholdServicesChooseTheEntitysOwnPanel:
@@ -921,6 +1024,8 @@ class TestNotificationDispatch:
         assert event_data["alert_name"] == "Kitchen"
         assert event_data["current_a"] == 20.0
         assert event_data["breaker_rating_a"] == 20.0
+        assert event_data["monitoring_rating_a"] == 20.0
+        assert event_data["monitoring_rating_user_set"] is False
         assert event_data["utilization_pct"] == 100.0
         assert event_data["panel_serial"] == "ABC123"
 
@@ -980,12 +1085,12 @@ class TestNotificationDispatch:
 
     def test_notification_message_format_spike(self):
         """Spike notification message includes current and rating."""
-        title, message = CurrentMonitor._format_notification(
+        title, message = format_notification(
             alert_type="spike",
             alert_name="Kitchen",
-            alert_id="sensor.kitchen_current",
+            entity_id="sensor.kitchen_current",
             current_a=22.1,
-            breaker_rating_a=20.0,
+            monitoring_rating_a=20.0,
             threshold_pct=100,
             utilization_pct=110.5,
             window_duration_s=None,
@@ -999,12 +1104,12 @@ class TestNotificationDispatch:
 
     def test_notification_message_format_continuous(self):
         """Continuous notification message includes window duration."""
-        title, message = CurrentMonitor._format_notification(
+        title, message = format_notification(
             alert_type="continuous_overload",
             alert_name="Kitchen",
-            alert_id="sensor.kitchen_current",
+            entity_id="sensor.kitchen_current",
             current_a=18.4,
-            breaker_rating_a=20.0,
+            monitoring_rating_a=20.0,
             threshold_pct=80,
             utilization_pct=92.0,
             window_duration_s=900,
@@ -1022,12 +1127,12 @@ class TestNotificationDispatch:
 
     def test_notification_custom_template_with_entity_id(self):
         """Custom templates produce expected output with entity_id placeholder."""
-        title, message = CurrentMonitor._format_notification(
+        title, message = format_notification(
             alert_type="spike",
             alert_name="Kitchen",
-            alert_id="sensor.kitchen_current",
+            entity_id="sensor.kitchen_current",
             current_a=22.1,
-            breaker_rating_a=20.0,
+            monitoring_rating_a=20.0,
             threshold_pct=100,
             utilization_pct=110.5,
             window_duration_s=None,
@@ -1039,12 +1144,12 @@ class TestNotificationDispatch:
 
     def test_notification_invalid_template_falls_back(self):
         """Invalid template placeholders fall back to defaults."""
-        title, message = CurrentMonitor._format_notification(
+        title, message = format_notification(
             alert_type="spike",
             alert_name="Kitchen",
-            alert_id="sensor.kitchen_current",
+            entity_id="sensor.kitchen_current",
             current_a=22.1,
-            breaker_rating_a=20.0,
+            monitoring_rating_a=20.0,
             threshold_pct=100,
             utilization_pct=110.5,
             window_duration_s=None,

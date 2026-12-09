@@ -77,16 +77,16 @@ from custom_components.span_panel.util import (
     pv_device_info,
 )
 from custom_components.span_panel.websocket import _classify_sub_device
-from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import slugify
 
 from .adapter_fixtures import schema_one_snapshot, schema_one_tree
 from .factories import pv_binding_for
+from .helpers import PANEL_NAME, add_panel_entry
 from .test_declared_but_unread import REFERENCE
 
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     MockEntityPlatform,
     async_test_home_assistant,
@@ -95,15 +95,10 @@ from pytest_homeassistant_custom_component.common import (
 PV_DEVICE: Final = "pv"
 """The inverter's Homie device id in the capture."""
 
-SOLAR_CIRCUIT: Final = "573066aaddd7b75114c4563ce3af18c4"
-"""The capture's solar circuit, which feeds its one inverter."""
-
 VENDOR_TOPIC: Final = "info/vendor-name"
 MODEL_TOPIC: Final = "info/model"
 FIRMWARE_TOPIC: Final = "info/firmware-version"
 SERIAL_TOPIC: Final = "info/serial-number"
-
-PANEL_NAME: Final = "SPAN Panel"
 
 FALLBACK_MANUFACTURER: Final = "Unknown"
 FALLBACK_MODEL: Final = "Solar Inverter"
@@ -188,20 +183,6 @@ def _pv_snapshot(**rewrites: str | None) -> SpanPanelSnapshot:
 # ---------------------------------------------------------------------------
 
 
-def _entry(hass: HomeAssistant, entry_id: str, serial: str) -> MockConfigEntry:
-    """A config entry keyed on the panel's serial, as the config flow makes one."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_HOST: "192.168.1.40", "device_name": PANEL_NAME},
-        options={},
-        title=PANEL_NAME,
-        entry_id=entry_id,
-        unique_id=serial,
-    )
-    entry.add_to_hass(hass)
-    return entry
-
-
 def _coordinator(
     hass: HomeAssistant, entry: MockConfigEntry, snapshot: SpanPanelSnapshot
 ) -> MagicMock:
@@ -257,7 +238,7 @@ async def _install(
     seed: Callable[[HomeAssistant, MockConfigEntry, str], None] | None = None,
 ) -> MockConfigEntry:
     """Set up both platforms the way the integration does, optionally over a seeded registry."""
-    entry = _entry(hass, entry_id, snapshot.serial_number)
+    entry = add_panel_entry(hass, entry_id, snapshot.serial_number)
     panel_device_id = await ensure_device_registered(hass, entry, snapshot, PANEL_NAME)
     if seed is not None:
         seed(hass, entry, panel_device_id)
@@ -357,8 +338,9 @@ def test_the_capture_declares_a_serial_and_publishes_none() -> None:
     """
     assert _declared(SERIAL_TOPIC), "the inverter no longer declares a serial number"
     assert schema_one_tree()[PV_DEVICE].get(SERIAL_TOPIC) is None, (
-        "the capture now values PV info/serial-number; decision 3 says it stays unvalued "
-        "until the flat side's PV device id is confirmed"
+        "the capture now values PV info/serial-number, so the identifier decision's "
+        "premise has changed; the check that matters is "
+        "test_a_serial_arriving_on_the_wire_does_not_move_the_device"
     )
 
 
@@ -468,13 +450,12 @@ async def test_a_serial_arriving_on_the_wire_does_not_move_the_device(
 ) -> None:
     """The whole reason the identifier does not mention the inverter's serial.
 
-    `_der_identifier` on the producer side prefers a serial over an instance id,
-    so the day firmware starts publishing `info/serial-number` the inverter's
-    *Homie* device id changes. A Home Assistant identifier derived from it would
-    change with it, and a changed identifier is a new device: the card empties,
-    the entities orphan, and an upgrade rehearsal becomes a device-replacement
-    rehearsal. Keyed on the panel's serial and the kind instead, so this test
-    publishes a serial and watches nothing move.
+    `info/serial-number` is declared by every PV `$description` and published by
+    no producer today. An identifier preferring it would change the day firmware
+    starts publishing one, and a changed identifier is a new device: the card
+    empties, the entities orphan, and an upgrade rehearsal becomes a
+    device-replacement rehearsal. Keyed on the panel's serial and the kind
+    instead, so this test publishes a serial and watches nothing move.
     """
     before = await _install(hass, _pv_snapshot(), "entry-pv-noserial")
     identifier_before = _pv_device(hass, before)
@@ -802,14 +783,13 @@ def test_the_firmware_version_is_no_longer_an_unread_declaration() -> None:
 def test_the_cards_firmware_read_is_enumerated_as_a_residual() -> None:
     """`pv_device_info` is not an entity, so its read is an exempt residual.
 
-    `SCHEMA_0_ONLY`: flat declares `software-version` on its `pv` device class
-    and the library maps it, while schema_1 carries no row -- a row states a
-    reading's unit and datatype, and a version string is identity, the same
-    argument as the `mid.*` and `panel.*` card reads. One adapter short of the
-    both-adapters gate either way, so it stays an exemption rather than becoming
-    a declaration.
+    `UNMAPPED`: the library reads the inverter's firmware version into the
+    snapshot and maps no row for it -- a row states a reading's unit and
+    datatype, and a version string is identity, the same argument as the
+    `mid.*` and `panel.*` card reads. So it is an exemption rather than a
+    declaration.
     """
-    assert RESIDUAL_EXEMPT_PATHS["pv.software_version"] is Producibility.SCHEMA_0_ONLY
+    assert RESIDUAL_EXEMPT_PATHS["pv.software_version"] is Producibility.UNMAPPED
     assert "pv.software_version" not in declared_field_paths()
 
 

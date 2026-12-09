@@ -1,17 +1,20 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Span Panel already configured. Only a single configuration is possible.",
+      "already_configured": "This SPAN Panel is already configured.",
       "cannot_connect": "Failed to connect to Span Panel",
-      "no_devices_found": "No devices found on the network",
       "no_host": "No host address was provided by the add-on.",
       "no_serial": "Could not determine the panel serial number.",
+      "not_ipv4_address": "The panel was discovered at an address that is not IPv4, and discovery supports only IPv4 addresses. Add the panel manually by its IPv4 address or host name.",
+      "not_span_panel": "No SPAN panel on v2 firmware answered at this address. Check that the panel is powered on and reachable.",
+      "panel_firmware_flat": "This panel is on spanos2 firmware, which publishes the older flat eBus schema. Update the panel's firmware, then try again.",
+      "reauth_failed": "That SPAN Panel is no longer configured, so there was nothing to reauthenticate.",
       "reauth_successful": "Authentication successful.",
-      "reconfigure_successful": "Host updated successfully.",
       "unique_id_mismatch": "The panel at this address has a different serial number. You cannot switch to a different panel during reconfiguration.",
       "v1_not_supported": "v1 firmware is not supported. Please upgrade your panel firmware to v2.",
       "host_not_set": "No panel address was set; restart the setup.",
-      "feed_no_circuits": "The upstream panel has no circuits to choose from yet. Try again once it has connected."
+      "feed_no_circuits": "The upstream panel has no circuits to choose from yet. Try again once it has connected.",
+      "no_devices_found": "No panel to add: the SPAN account has none, or none was chosen."
     },
     "error": {
       "ca_leaf_mismatch": "The certificate this panel serves is not signed by the authority it published. Check that the HTTPS port is correct and that nothing is intercepting the connection, then try again.",
@@ -21,8 +24,10 @@
       "cannot_connect": "Failed to connect to Span Panel",
       "fqdn_registration_failed": "Could not register the domain name with the panel or the TLS certificate was not updated in time.",
       "https_port_is_plaintext": "Port 80 is the plaintext HTTP port. Enter the port the panel serves TLS on — 443 unless something moved it.",
+      "https_port_unreachable": "No TLS connection could be made on HTTPS port {https_port}, so there was no certificate to check against the authority the panel published. Check that the panel serves TLS on that port — 443 unless something moved it — then try again.",
       "host_required": "Host is required",
       "invalid_auth": "Invalid authentication",
+      "panel_firmware_flat": "This panel is on spanos2 firmware, which publishes the older flat eBus schema. Update the panel's firmware, then try again.",
       "panel_not_ready": "The panel is not ready to register Home Assistant yet, usually because it is still starting up. Wait a moment, then try again.",
       "passphrase_unavailable": "The panel cannot issue credentials because its passphrase is not available yet. This does not mean a passphrase was entered incorrectly. Wait a few minutes, then try again.",
       "rate_limited": "The panel is limiting registration attempts. Try again in {retry_after} seconds.",
@@ -62,9 +67,9 @@
           "entity_naming_pattern": "Naming pattern"
         },
         "data_description": {
-          "entity_naming_pattern": "Friendly names use circuit labels from the panel. Tab-based names use breaker tab numbers for stable entity IDs."
+          "entity_naming_pattern": "Both choices build each new entity's ID once, when it is created: circuit names from the circuit's name in the SPAN app, circuit numbers from its breaker's position. Displayed names follow the SPAN app either way."
         },
-        "description": "Choose how circuit-related entities are named in Home Assistant.",
+        "description": "Choose how the entity IDs of new circuit entities are built.",
         "title": "Circuit entity naming"
       },
       "choose_v2_auth": {
@@ -567,13 +572,22 @@
       "message": "Entity {entity_id} belongs to a different SPAN Panel than config entry {config_entry_id}. Leave config_entry_id out, or name the entity's own panel."
     },
     "monitoring_not_enabled": {
-      "message": "No SPAN panel with current monitoring enabled."
+      "message": "Current monitoring is off on this SPAN Panel. Turn it on before changing its thresholds."
+    },
+    "monitoring_panel_not_loaded": {
+      "message": "The SPAN Panel is not loaded, so its current monitoring, and the ratings it judges against, cannot be read or changed."
+    },
+    "monitoring_panel_unknown": {
+      "message": "No SPAN Panel has config entry {config_entry_id}, so there is no monitoring to read or change."
     },
     "panel_auth_failed": {
       "message": "Authentication with the SPAN Panel failed. Please reauthenticate."
     },
     "panel_connection_failed": {
       "message": "Failed to connect to the SPAN Panel at {host}."
+    },
+    "panel_firmware_flat": {
+      "message": "SPAN panel {panel} is on spanos2 firmware, which publishes the older flat eBus schema; update the panel's firmware and it reconnects on its own"
     },
     "panel_not_ready": {
       "message": "The SPAN Panel is not ready. Please check that the panel is online."
@@ -637,6 +651,33 @@
     },
     "cloud_account_missing": {
       "message": "This panel has no SPAN account linked."
+    },
+    "package_ratings_not_published": {
+      "message": "The panel does not publish a breaker rating for this circuit, so ratings cannot be copied from the SPAN app for it."
+    },
+    "package_ratings_no_service_rating": {
+      "message": "The panel does not publish a service rating, so ratings copied from the SPAN app cannot be checked against it."
+    },
+    "package_ratings_not_arrived": {
+      "message": "The panel has not reported this circuit's rating, its breaker space or its service rating, which copied ratings are checked against, so they cannot be checked."
+    },
+    "package_ratings_panel_describes_breakers": {
+      "message": "This panel publishes each circuit of a multi-load breaker with its own rating, and current monitoring judges circuits that share a meter against those ratings, so there are no ratings to copy from the SPAN app."
+    },
+    "package_ratings_spaces": {
+      "message": "Ratings can be copied from the SPAN app only for a circuit in one or two breaker spaces."
+    },
+    "package_ratings_not_two": {
+      "message": "Enter both ratings in the order the SPAN app shows them, such as [20, 30] for 20-30A, or the panel's rating alone to clear them."
+    },
+    "package_ratings_first_not_panel": {
+      "message": "The first rating must be the {panel_rating} A the panel publishes for this circuit. Enter the ratings in the order the SPAN app shows them."
+    },
+    "package_ratings_above_service_rating": {
+      "message": "The ratings copied from the SPAN app add up to more than the panel's service rating of {service_rating} A."
+    },
+    "package_ratings_circuit_unknown": {
+      "message": "This panel has no circuit with that id."
     }
   },
   "options": {
@@ -738,8 +779,8 @@
     },
     "entity_naming_pattern": {
       "options": {
-        "circuit_numbers": "Circuit Numbers (e.g., span_panel_circuit_15_power)",
-        "friendly_names": "Friendly Names (e.g., span_panel_kitchen_outlets_power)"
+        "circuit_numbers": "Circuit numbers (e.g., span_panel_circuit_15_power)",
+        "friendly_names": "Circuit names (e.g., span_panel_kitchen_outlets_power)"
       }
     },
     "history_resolution": {
@@ -763,7 +804,7 @@
       "fields": {
         "circuit_id": {
           "name": "Circuit",
-          "description": "The circuit power sensor entity."
+          "description": "The circuit: its current sensor, any other of its entities, or its circuit id."
         },
         "continuous_threshold_pct": {
           "name": "Continuous threshold (%)",
@@ -797,7 +838,39 @@
       "fields": {
         "circuit_id": {
           "name": "Circuit",
-          "description": "The circuit power sensor entity."
+          "description": "The circuit: its current sensor, any other of its entities, or its circuit id."
+        },
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "Optional config entry id. Only needed when more than one SPAN panel is configured."
+        }
+      }
+    },
+    "set_circuit_package_ratings": {
+      "name": "Set circuit package ratings",
+      "description": "Copy a tandem breaker's ratings from the SPAN app, in the order it shows them (20-30A is [20, 30]), so current monitoring judges the circuit's space against both breakers together. The first must be the rating the panel publishes for the circuit, and the panel's rating alone clears them. The Breaker Rating sensor keeps showing the panel's rating. Offered only for a circuit in one or two breaker spaces, with both breakers together no more than the panel's service rating, and not on a panel that publishes each circuit of a multi-load breaker with its own rating. A copy for a circuit across two spaces is kept but not applied, because the panel reports only the average of that circuit's two legs, which can hide an overloaded leg.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuit",
+          "description": "The circuit: its current sensor, any other of its entities, or its circuit id."
+        },
+        "package_ratings_a": {
+          "name": "Package ratings (A)",
+          "description": "The breaker ratings exactly as the SPAN app shows this circuit, first to last, in whole amps: [20, 30] for 20-30A. The first is the rating the panel publishes. A circuit in one or two breaker spaces takes a copy; one across two spaces is kept but not applied, because the panel reports only the average of its two legs."
+        },
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "Optional config entry id. Only needed when more than one SPAN panel is configured."
+        }
+      }
+    },
+    "clear_circuit_package_ratings": {
+      "name": "Clear circuit package ratings",
+      "description": "Remove the ratings copied from the SPAN app for a circuit, so current monitoring judges it against the breaker rating the panel publishes.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuit",
+          "description": "The circuit: its current sensor, any other of its entities, or its circuit id."
         },
         "config_entry_id": {
           "name": "Config entry",
@@ -1085,7 +1158,8 @@
         "abort": {
           "entry_gone": "That SPAN Panel is no longer configured.",
           "ca_unreadable": "The panel's certificate authority could not be read. Check that the panel is reachable and try again.",
-          "ca_leaf_mismatch": "The certificate this panel serves is not signed by the authority it published, so that authority has not been offered for you to accept and nothing has been changed. Check that the HTTPS port is correct and that nothing is intercepting the connection, then try again."
+          "ca_leaf_mismatch": "The certificate this panel serves is not signed by the authority it published, so that authority has not been offered for you to accept and nothing has been changed. Check that the HTTPS port is correct and that nothing is intercepting the connection, then try again.",
+          "broker_port_unreachable": "No TLS connection could be made on the panel's broker port {broker_port}, so the authority it published could not be checked against the certificate it serves; that authority has not been offered for you to accept and nothing has been changed. Check that the panel is reachable and powered on, then try again."
         }
       }
     },
@@ -1101,7 +1175,8 @@
         "abort": {
           "entry_gone": "That SPAN Panel is no longer configured.",
           "ca_unreadable": "The panel's certificate authority could not be read. Check that the panel is reachable and try again.",
-          "ca_leaf_mismatch": "The certificate this panel serves is not signed by the authority it published, so that authority has not been offered for you to accept and nothing has been changed. Check that the HTTPS port is correct and that nothing is intercepting the connection, then try again."
+          "ca_leaf_mismatch": "The certificate this panel serves is not signed by the authority it published, so that authority has not been offered for you to accept and nothing has been changed. Check that the HTTPS port is correct and that nothing is intercepting the connection, then try again.",
+          "broker_port_unreachable": "No TLS connection could be made on the panel's broker port {broker_port}, so the authority it published could not be checked against the certificate it serves; that authority has not been offered for you to accept and nothing has been changed. Check that the panel is reachable and powered on, then try again."
         }
       }
     },
@@ -1124,6 +1199,18 @@
     "unvalidated_hardware_no_model": {
       "title": "SPAN Panel hardware not validated with this release",
       "description": "Hardware version {version} with an unknown model has not been validated with this release. Setup has stopped, and no entities are created for this panel."
+    },
+    "panel_firmware_flat": {
+      "title": "SPAN panel firmware needs an update",
+      "description": "{panel} is on spanos2 firmware, which publishes the older flat eBus schema that this integration no longer supports. Update the panel's firmware; it reconnects on its own once updated."
+    },
+    "circuit_devices_converted": {
+      "title": "SPAN Panel circuits now have their own devices",
+      "description": "Each circuit of {panel} is now a device of its own under the panel, named by the circuit's name in the SPAN app, and its entities are named by what they measure, such as Power. No entity ID has changed, so automations, scripts and dashboards that use entity IDs keep working.\n\n**Displayed names that changed:**\n\n{renamed}\n\n**Areas moved to the circuit's device**, so a circuit's entities now share one area:\n\n{area_changes}\n\n**Circuits whose areas were left as they were**, because their breaker switch has no area. Their entities show without the circuit's name. To restore it, set an area on the circuit's device and clear the entities' own areas, knowing that the breaker switch then joins that area too, where an area-wide turn-off reaches it.\n\n{circuits_left_in_areas}\n\nTemplates that read an entity's device, such as `device_name` or `device_entities`, now see the circuit's device instead of the panel. Dismiss this notice once you have read it."
+    },
+    "breaker_switch_in_area": {
+      "title": "SPAN Panel breaker switch joined an area",
+      "description": "{switch} is a new breaker switch on a circuit whose device is in {area}, so the switch is in {area} too. An area-wide action, such as turning off everything in {area}, now turns this breaker off. To keep it out of such actions, give the switch a different area of its own or remove the area from its circuit's device. Dismiss this notice once you have read it."
     },
     "cloud_fields_unavailable": {
       "title": "Not available through SPAN's cloud",

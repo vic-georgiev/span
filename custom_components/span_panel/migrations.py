@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 # Must match the storage version produced by the latest supported entry format.
-CURRENT_CONFIG_VERSION = 7
-CURRENT_CONFIG_MINOR_VERSION = 4
+CURRENT_CONFIG_VERSION = 8
+CURRENT_CONFIG_MINOR_VERSION = 0
 
 _UNMAPPED_TAB_SENSORS_OPTION = "enable_unmapped_circuit_sensors"
 """The retired option's key, spelled out because nothing else reads it any more."""
@@ -28,11 +28,11 @@ _UNMAPPED_TAB_SENSORS_OPTION = "enable_unmapped_circuit_sensors"
 _CONTROL_MODE_VALUES = frozenset(mode.value for mode in ControlMode)
 
 
-async def async_migrate_entry(hass: HomeAssistant, config_entry: SpanPanelConfigEntry) -> bool:
+async def async_migrate_entry(hass: HomeAssistant, config_entry: SpanPanelConfigEntry) -> None:
     """Migrate config entry through successive versions.
 
     Supports upgrades from v1.3.1+ (config version 2) through to the
-    current version 7.4. Each step mutates only the fields relevant to
+    current version 8.0. Each step mutates only the fields relevant to
     that version boundary.
 
     Core also calls this for an entry a newer release has already moved past
@@ -43,7 +43,7 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: SpanPanelConfig
         CURRENT_CONFIG_VERSION,
         CURRENT_CONFIG_MINOR_VERSION,
     ):
-        return True
+        return
 
     _LOGGER.debug(
         "Migrating config entry %s from version %s.%s to %s.%s",
@@ -226,7 +226,19 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: SpanPanelConfig
         )
         _LOGGER.debug("Migrated config entry %s to version 7.4", config_entry.entry_id)
 
-    return True
+    # --- v7.4 → v8.0: close the way back to a 7.x release ---
+    if config_entry.version == 7:
+        # Nothing stored in the entry changes. From this release each circuit's
+        # entities sit on a device of their own, which no 7.x release knows, and
+        # the major version is the one thing Core checks before it hands an
+        # entry to an older release: it refuses a higher one outright, where a
+        # higher minor version is set up as it stands.
+        hass.config_entries.async_update_entry(
+            config_entry,
+            version=8,
+            minor_version=0,
+        )
+        _LOGGER.debug("Migrated config entry %s to version 8.0", config_entry.entry_id)
 
 
 def _remove_unmapped_tab_sensors(hass: HomeAssistant, config_entry: SpanPanelConfigEntry) -> None:

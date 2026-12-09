@@ -24,7 +24,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
-import voluptuous as vol
+import probatio as vol
 
 from custom_components.span_panel.const import (
     API_VERSION_CLOUD,
@@ -313,9 +313,10 @@ class CloudAccountSubentryFlow(ConfigSubentryFlow):
             return await self.async_step_panel()
         # Why nothing fit, most actionable first: the local panel is not
         # running, SPAN could not be reached, or no panel has these breakers.
-        for reason in ("panel_not_loaded", "cannot_connect"):
-            if reason in errors:
-                return self.async_abort(reason=reason)
+        if "panel_not_loaded" in errors:
+            return self.async_abort(reason="panel_not_loaded")
+        if "cannot_connect" in errors:
+            return self.async_abort(reason="cannot_connect")
         return self.async_abort(
             reason="no_matching_panel",
             description_placeholders={"panel": self._get_entry().title},

@@ -9,7 +9,8 @@ The dashboard is enabled via the integration's configuration options:
 
 1. Go to `Settings` > `Devices & Services` > `SPAN Panel` > `Configure` > `General Options`
 2. Check **Show Dashboard in Sidebar** to add a sidebar entry
-3. Optionally check **Admin Users Only** to restrict access to administrator accounts
+3. Optionally check **Admin Users Only** to restrict access to administrator accounts; it appears only while **Show Dashboard in Sidebar** is checked, and keeps
+   its value while the sidebar entry is off
 
 ![Configuration Options](images/config_flow.png)
 
@@ -34,8 +35,8 @@ Use the **Enable Switches** toggle in the banner to globally enable or disable c
 Beyond the panel grid, each panel (and the cross-panel Favorites view) exposes two list-oriented tabs:
 
 - **By Activity** — circuits sorted by live power (or current, when the unit toggle is on Amps), highest first. A search box filters rows by name.
-- **By Area** — circuits grouped by their Home Assistant area (entity-level assignment first, then device-level fallback). Unassigned circuits land in a
-  dedicated group at the bottom.
+- **By Area** — circuits grouped by their Home Assistant area: the area of the circuit's device first, then an area one of its entities has of its own, then the
+  area of a device its entities are on, such as a charger's, then the panel's. Unassigned circuits land in a dedicated group at the bottom.
 
 Each row shows breaker rating, live utilization %, circuit name, shedding-priority icon, an ON/OFF toggle (tappable once the **Enable Switches** slider is
 armed), live power / current value, a gear icon that opens the side panel, and a chevron to expand the row's chart.
@@ -54,7 +55,12 @@ top of the panel header) → **List View Columns**.
 ## Monitoring View
 
 The Monitoring tab provides current-based alerting for individual circuits. It detects sustained high utilization and transient spikes relative to each
-circuit's breaker rating, then delivers notifications through configurable channels.
+circuit's breaker rating, then delivers notifications through configurable channels. On a MAIN 32, a tandem's second rating can be copied from the SPAN app so
+that monitoring judges both breakers together; see [Tandem and Multi-Load Breakers](tandems.md).
+
+Changing monitoring's settings, thresholds or copied ratings, or sending a test notification, takes a Home Assistant administrator or an automation, whichever
+of the [options restricting who can operate the panel](README.md#restricting-who-can-operate-the-panel) are chosen; a script a person runs carries that person's
+user. Any user can read monitoring's settings and status.
 
 ### Global Settings
 
@@ -74,17 +80,46 @@ circuit's breaker rating, then delivers notifications through configurable chann
 - **Priority** — Notification priority level (controls iOS interruption level and Android notification channel)
 - **Title/Message Templates** — Customizable templates with the following variables:
 
-  | Variable             | Description                     | Example                     |
-  | -------------------- | ------------------------------- | --------------------------- |
-  | `{name}`             | Circuit or mains friendly name  | Kitchen Oven                |
-  | `{entity_id}`        | HA entity ID                    | sensor.kitchen_oven_current |
-  | `{alert_type}`       | Alert category                  | spike, continuous_overload  |
-  | `{current_a}`        | Current draw in amps            | 18.3                        |
-  | `{breaker_rating_a}` | Breaker rating in amps          | 20                          |
-  | `{threshold_pct}`    | Configured threshold percentage | 80                          |
-  | `{utilization_pct}`  | Actual utilization percentage   | 91.5                        |
-  | `{window_m}`         | Window duration in minutes      | 5                           |
-  | `{local_time}`       | Local time of the alert         | 2:15 PM                     |
+  | Variable             | Description                                                                                                                                                                                                                | Example                     |
+  | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+  | `{name}`             | The circuit's name as Home Assistant shows it, the name you gave its device where you renamed it, which the event's `alert_name` carries; for circuits that share a meter, their names joined with " + "; or the mains leg | Kitchen Oven                |
+  | `{entity_id}`        | The entity ID of the circuit's Current sensor, or its Power sensor where it has none; for circuits that share a meter, that of the circuit the event's `alert_id` names; for the mains, the leg's Current sensor           | sensor.kitchen_oven_current |
+  | `{alert_type}`       | Alert category                                                                                                                                                                                                             | spike, continuous_overload  |
+  | `{current_a}`        | Current draw in amps                                                                                                                                                                                                       | 18.3                        |
+  | `{breaker_rating_a}` | Rating in amps the circuit is judged against                                                                                                                                                                               | 20                          |
+  | `{threshold_pct}`    | Configured threshold percentage                                                                                                                                                                                            | 80                          |
+  | `{utilization_pct}`  | Actual utilization percentage                                                                                                                                                                                              | 91.5                        |
+  | `{window_m}`         | Window duration in minutes                                                                                                                                                                                                 | 5                           |
+  | `{local_time}`       | Local time of the alert                                                                                                                                                                                                    | 2:15 PM                     |
+
+  `{breaker_rating_a}` keeps its name so existing templates still work, but it carries the rating the circuit is judged against: both breakers of a tandem whose
+  ratings you copied from the SPAN app, else the breaker rating the panel publishes.
+
+- **Event bus** — With the HA event bus selected, each alert fires a `span_panel_current_alert` event for automations. Its data:
+
+  | Key                          | Description                                                                                                                                                                                                                                                                                                               |
+  | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `alert_source`               | `circuit` or `mains`                                                                                                                                                                                                                                                                                                      |
+  | `alert_id`                   | The circuit's id, or the mains leg (such as `upstream_l1`)                                                                                                                                                                                                                                                                |
+  | `alert_name`                 | The circuit's name as Home Assistant shows it, the name you gave its device where you renamed it, which the notification's `{name}` carries; for circuits that share a meter, their names joined with " + "; or the mains leg (such as `Mains Upstream L1`). An automation that must not follow a rename reads `alert_id` |
+  | `alert_type`                 | `spike` or `continuous_overload`                                                                                                                                                                                                                                                                                          |
+  | `current_a`                  | Current draw in amps                                                                                                                                                                                                                                                                                                      |
+  | `breaker_rating_a`           | The breaker rating the panel publishes; for circuits that share a meter, the group's capacity over those ratings, and null if any has none                                                                                                                                                                                |
+  | `monitoring_rating_a`        | The rating the alert judged against: both breakers of a tandem whose ratings you copied from the SPAN app, else the panel's rating                                                                                                                                                                                        |
+  | `monitoring_rating_user_set` | Whether `monitoring_rating_a` comes from ratings you copied                                                                                                                                                                                                                                                               |
+  | `package_ratings_a`          | The ratings you copied from the SPAN app, such as `[20, 30]`; null where there are none, and for a shared meter and the mains                                                                                                                                                                                             |
+  | `package_ratings_state`      | `applies`, or `averaged_legs` where a copy across two spaces is kept but not applied; null where `package_ratings_a` is                                                                                                                                                                                                   |
+  | `threshold_pct`              | Configured threshold percentage                                                                                                                                                                                                                                                                                           |
+  | `utilization_pct`            | Actual utilization percentage, against `monitoring_rating_a`                                                                                                                                                                                                                                                              |
+  | `panel_serial`               | The panel's serial number                                                                                                                                                                                                                                                                                                 |
+  | `local_time`                 | Local time of the alert                                                                                                                                                                                                                                                                                                   |
+  | `window_duration_s`          | Seconds spent over the continuous threshold (continuous overloads; the test event carries a sample)                                                                                                                                                                                                                       |
+  | `over_threshold_since`       | When the circuit went over the continuous threshold, as an ISO 8601 time (continuous overloads only)                                                                                                                                                                                                                      |
+  | `test`                       | Present, and true, only on the event the test notification fires                                                                                                                                                                                                                                                          |
+
+  Copied ratings never change `breaker_rating_a`, which is the panel's rating, as the Breaker Rating sensor shows. The rating the `{breaker_rating_a}` text
+  placeholder carries is `monitoring_rating_a` here. For the mains both are its rating, `monitoring_rating_user_set` is false and `package_ratings_a` and
+  `package_ratings_state` null.
 
 ### Monitored Points
 
@@ -92,6 +127,15 @@ Each circuit can be individually enabled or disabled for monitoring, with per-ci
 values.
 
 ![Monitoring Configuration](images/monitoring.png)
+
+![Monitored Points](images/monitoring2.png)
+
+### Copying a Tandem's Ratings from the SPAN App
+
+On a MAIN 32, the Monitoring tab's **Rating** column and the **Monitoring** section of a circuit's side panel let you copy the second rating the SPAN app shows
+for a tandem, such as the 30 of a 20-30A, so current monitoring judges the space against both breakers together. Other SPAN panels publish every breaker's
+rating, so they offer no field. See [Tandem and Multi-Load Breakers](tandems.md) for what to copy, examples of both places, quads and tandem-quads, the
+services, and the notifications.
 
 ## Adopted View
 

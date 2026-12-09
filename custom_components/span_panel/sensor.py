@@ -18,7 +18,6 @@ from .const import (
     API_VERSION_CLOUD,
     CONF_API_VERSION,
     CONF_DEVICE_NAME,
-    ENABLE_CIRCUIT_NET_ENERGY_SENSORS,
     ENABLE_PANEL_NET_ENERGY_SENSORS,
     USE_CIRCUIT_NUMBERS,
 )
@@ -46,9 +45,6 @@ from .sensor_definitions import (
     BATTERY_SENSOR,
     BESS_METADATA_SENSORS,
     BESS_TELEMETRY_SENSORS,
-    CIRCUIT_BREAKER_RATING_SENSOR,
-    CIRCUIT_CURRENT_SENSOR,
-    CIRCUIT_SENSORS,
     DECLARED_PANEL_READINGS,
     DOWNSTREAM_L1_CURRENT_SENSOR,
     DOWNSTREAM_L2_CURRENT_SENSOR,
@@ -69,6 +65,7 @@ from .sensor_definitions import (
     STATUS_SENSORS,
     UPSTREAM_L1_CURRENT_SENSOR,
     UPSTREAM_L2_CURRENT_SENSOR,
+    circuit_sensor_descriptions,
 )
 from .sensor_evse import SpanEvseSensor
 from .sensor_panel import (
@@ -261,7 +258,9 @@ def _build_evse_device_info_map(
     """Build a mapping of EVSE feed circuit IDs to their EVSE DeviceInfo.
 
     Circuit sensors for EVSE feed circuits are assigned to the EVSE sub-device
-    instead of the panel device, keeping all charger-related entities together.
+    instead of their circuit's own device, keeping all charger-related entities
+    together. Only the sensors: the feed circuit's breaker switch and priority
+    select go on its circuit's device like every other circuit's.
     """
     if not snapshot.evse:
         return {}
@@ -294,64 +293,31 @@ def create_circuit_sensors(
     snapshot: SpanPanelSnapshot,
     config_entry: ConfigEntry,
 ) -> list[SpanCircuitPowerSensor | SpanCircuitEnergySensor]:
-    """Create circuit-level sensors for named circuits."""
+    """Create each circuit's sensors: the ones `circuit_sensor_descriptions` lists for it.
+
+    Which sensors a circuit gets is decided there and nowhere else, because the
+    conversion to circuit devices reads the same answer to know which registry
+    rows this platform is about to add again.
+    """
     entities: list[SpanCircuitPowerSensor | SpanCircuitEnergySensor] = []
 
     # Build EVSE device info so feed circuit sensors land on the charger device
     evse_device_map = _build_evse_device_info_map(coordinator, snapshot)
 
-    circuit_net_energy_enabled = config_entry.options.get(ENABLE_CIRCUIT_NET_ENERGY_SENSORS, True)
-
-    for circuit_id in snapshot.circuits:
+    for circuit_id, circuit in snapshot.circuits.items():
         device_override = evse_device_map.get(circuit_id)
-        circuit_data = snapshot.circuits.get(circuit_id)
-
-        for circuit_description in CIRCUIT_SENSORS:
-            # Skip net energy sensors if disabled
-            is_net_energy_sensor = circuit_description.energy_role is EnergyRole.NET
-
-            if not circuit_net_energy_enabled and is_net_energy_sensor:
-                continue
-
-            if circuit_description.key == "circuit_power":
-                entities.append(
-                    SpanCircuitPowerSensor(
-                        coordinator,
-                        circuit_description,
-                        snapshot,
-                        circuit_id,
-                        device_info_override=device_override,
-                    )
-                )
-            else:
-                entities.append(
-                    SpanCircuitEnergySensor(
-                        coordinator,
-                        circuit_description,
-                        snapshot,
-                        circuit_id,
-                        device_info_override=device_override,
-                    )
-                )
-
-        # Per-circuit current sensor (v2 only)
-        if circuit_data and circuit_data.current_a is not None:
-            entities.append(
-                SpanCircuitPowerSensor(
-                    coordinator,
-                    CIRCUIT_CURRENT_SENSOR,
-                    snapshot,
-                    circuit_id,
-                    device_info_override=device_override,
-                )
+        for description in circuit_sensor_descriptions(circuit, config_entry.options):
+            # An energy sensor is a description that declares its part in the
+            # circuit's energy. Power, Current and Breaker Rating declare none.
+            sensor_class = (
+                SpanCircuitPowerSensor
+                if description.energy_role is None
+                else SpanCircuitEnergySensor
             )
-
-        # Per-circuit breaker rating sensor (v2 only)
-        if circuit_data and circuit_data.breaker_rating_a is not None:
             entities.append(
-                SpanCircuitPowerSensor(
+                sensor_class(
                     coordinator,
-                    CIRCUIT_BREAKER_RATING_SENSOR,
+                    description,
                     snapshot,
                     circuit_id,
                     device_info_override=device_override,
@@ -402,15 +368,12 @@ def create_mid_sensors(
 ) -> list[SpanMidSensor]:
     """Create the Microgrid Interconnect sub-device and its sensors.
 
-    v1.0 only, and purely additive: no flat panel publishes a MID, so `has_mid` is false
-    everywhere today and nothing a user has changes. Presence is the library's optional
-    `mid` field rather than a sentinel value, so there is nothing to infer.
+    Presence is the library's optional `mid` field rather than a sentinel value, so
+    there is nothing to infer, and a panel that declares no MID gets no device.
 
-    DUAL-SCHEMA: gated on what the snapshot carries, never on a version or a config flag. A
-    panel that hot-loads parent/child mid-life gains the MID as a capability change, the
-    coordinator reloads, and the device appears; one that never does simply never sees
-    it. When the flat path retires, this gate can go and the sensors become
-    unconditional.
+    Gated on what the snapshot carries, never on a version or a config flag. A panel
+    that gains a MID mid-life reports it as a capability change, the coordinator
+    reloads, and the device appears.
     """
     if not has_mid(snapshot):
         return []
@@ -425,21 +388,18 @@ def create_shed_forecast_sensors(
     """Create the backup-planning forecast sensors the panel can actually fill.
 
     Two gates, not one, because absence has two shapes here. `has_shed_forecast`
-    answers whether the panel publishes the capability at all — false on every
-    flat panel and on any v1.0 firmware that omits the node, and the reason a
-    reload creates these when a panel gains it mid-life. The per-description
-    check then answers whether *this* estimate is among what the node publishes:
-    the catalog marks all four times SHOULD rather than MUST, so a partial
-    node is legal and the half it omits must produce no entity rather than one
-    permanently unknown.
+    answers whether the panel publishes the capability at all — false on any
+    firmware that omits the node, and the reason a reload creates these when a
+    panel gains it mid-life. The per-description check then answers whether
+    *this* estimate is among what the node publishes: the catalog marks all four
+    times SHOULD rather than MUST, so a partial node is legal and the half it
+    omits must produce no entity rather than one permanently unknown.
 
     The presence test is the description's own `value_fn`. The field a sensor
     reads is exactly the field whose absence should suppress it, so asking the
     reader is what keeps the gate from drifting away from the read.
 
-    DUAL-SCHEMA: gated on what the snapshot carries, never on a version or a
-    config flag. When the flat path retires, the first gate goes and the second
-    stays — a v1.0 panel may still publish a partial node.
+    Both gates read what the snapshot carries, never a version or a config flag.
     """
     if not has_shed_forecast(snapshot):
         return []
@@ -471,9 +431,9 @@ def create_pcs_sensors(
     stays. Both results the capability marks `SHOULD`, so a panel publishing the
     node without them is unusual firmware rather than an expected shape.
 
-    DUAL-SCHEMA: gated on what the snapshot carries, never on a version. No flat
-    panel publishes the capability, and a v1.0 panel that gains it reaches
-    `detect_capabilities` and picks the entities up on the reload.
+    Gated on what the snapshot carries, never on a version, so a panel that gains
+    the capability reaches `detect_capabilities` and picks the entities up on the
+    reload.
     """
     if not has_pcs(snapshot):
         return []
@@ -486,8 +446,8 @@ def create_battery_sensors(
 ) -> list[SpanPanelBattery | SpanPanelPowerSensor | SpanBessMetadataSensor]:
     """Create battery sensors when BESS is commissioned.
 
-    Auto-detected from soe_percentage — only a commissioned BESS reports SoE.
-    All BESS sensors live on the BESS sub-device.
+    Detected by `has_bess`, where the battery's declaration decides. All BESS
+    sensors live on the BESS sub-device.
     """
     if not has_bess(snapshot):
         return []
@@ -509,11 +469,11 @@ def create_battery_sensors(
 
     # What the BESS reports about itself, gated per description because it comes
     # from capability nodes a BESS may not have. `has_bess_telemetry` answers
-    # whether it publishes either node at all -- false on every flat panel, and
-    # the reason a reload creates these when a BESS gains them mid-life. The
-    # per-description check then asks whether *this* reading is among what it
-    # publishes: a BESS with a `meter` node and no `status` node is legal, and the
-    # half it omits must produce no entity rather than one permanently unknown.
+    # whether it publishes either node at all, and is the reason a reload creates
+    # these when a BESS gains them mid-life. The per-description check then asks
+    # whether *this* reading is among what it publishes: a BESS with a `meter`
+    # node and no `status` node is legal, and the half it omits must produce no
+    # entity rather than one permanently unknown.
     #
     # The presence test is the description's own `value_fn`, so the gate cannot
     # drift away from the read it is gating.

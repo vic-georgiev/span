@@ -1,4 +1,4 @@
-"""The control lock's state across a reload, and what it is before there is one.
+"""The control lock's state across a reload and an id edit, and what it is before there is one.
 
 Separate from `test_control_gate.py` because these go through a real config
 entry setup and a real `async_reload`. The gate tests construct the switch
@@ -10,107 +10,58 @@ knows what the last run left behind is the entity.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import Awaitable, Callable
 import contextlib
 from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.const import CONF_HOST, STATE_OFF, STATE_ON, Platform
+from homeassistant.const import (
+    ATTR_RESTORED,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
 from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.helpers import area_registry as ar, entity_registry as er
+from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     MockUser,
     mock_restore_cache_with_extra_data,
 )
 
-from custom_components.span_panel.const import (
-    CONF_API_VERSION,
-    CONF_EBUS_BROKER_HOST,
-    CONF_EBUS_BROKER_PASSWORD,
-    CONF_EBUS_BROKER_PORT,
-    CONF_EBUS_BROKER_USERNAME,
-    CONF_HTTP_PORT,
-    DOMAIN,
-)
-from custom_components.span_panel.control_gate import ControlLock
-from custom_components.span_panel.migrations import (
-    CURRENT_CONFIG_MINOR_VERSION,
-    CURRENT_CONFIG_VERSION,
-)
-from custom_components.span_panel.options import CONTROL_LOCK_TIMEOUT
+from custom_components.span_panel.const import DOMAIN
+from custom_components.span_panel.control_gate import ControlLock, ControlMode
+from custom_components.span_panel.options import CONTROL_LOCK_TIMEOUT, CONTROL_MODE
+from custom_components.span_panel.switch import SpanPanelControlLockSwitch
 
 from .common import async_fire_time_changed
-from .factories import SpanPanelSnapshotFactory
+from .helpers import watch_add_and_remove
+from .switch_platform_setup import set_control_mode, switch_platform_setup, v2_entry
 
 LOCK_ENTITY = "switch.span_panel_control_lock"
+EDITED_LOCK_ENTITY = "switch.panel_control_lock"
 SERIAL = "sp3-lock-001"
 
 
-def _entry(timeout: float) -> MockConfigEntry:
-    """Build a v2 entry with the control-lock feature configured to `timeout`."""
-    return MockConfigEntry(
-        domain=DOMAIN,
-        data={
-            CONF_API_VERSION: "v2",
-            CONF_HOST: "192.168.1.50",
-            CONF_EBUS_BROKER_HOST: "span-panel.local",
-            CONF_EBUS_BROKER_USERNAME: "mqtt-user",
-            CONF_EBUS_BROKER_PASSWORD: "hunter2-synthetic",
-            CONF_EBUS_BROKER_PORT: 8883,
-            CONF_HTTP_PORT: 80,
-        },
-        options={CONTROL_LOCK_TIMEOUT: timeout},
-        entry_id="entry-control-lock",
-        title="SPAN Panel",
-        unique_id=SERIAL,
-        version=CURRENT_CONFIG_VERSION,
-        minor_version=CURRENT_CONFIG_MINOR_VERSION,
-    )
+def _panel(
+    hass: HomeAssistant, *, timeout: float, mode: ControlMode | None = None
+) -> contextlib.AbstractAsyncContextManager[MockConfigEntry]:
+    """Set up, for real, an entry with the control-lock feature configured to `timeout`.
 
-
-@contextlib.asynccontextmanager
-async def _panel(hass: HomeAssistant, *, timeout: float) -> AsyncIterator[MockConfigEntry]:
-    """Set the entry up for real, with only the switch platform forwarded.
-
-    The transport and the coordinator are stubs -- neither has anything to do
-    with the lock -- but the entry setup, the platform forward, the entity
-    registry and the unload path are all the real ones, because a reload is
-    exactly those four things.
+    `mode` None leaves the control mode unset, as most entries have it. The
+    transport and the coordinator are stubs -- neither has anything to do with
+    the lock -- but the entry setup, the platform forward, the entity registry
+    and the unload path are all the real ones, because a reload is exactly
+    those four things. See `switch_platform_setup`.
     """
-    entry = _entry(timeout)
-    entry.add_to_hass(hass)
-
-    snapshot = SpanPanelSnapshotFactory.create(serial_number=SERIAL, circuits={})
-    client = MagicMock()
-    client.connect = AsyncMock()
-    client.close = AsyncMock()
-    coordinator = MagicMock()
-    coordinator.data = snapshot
-    coordinator.transport_dead = False
-    coordinator.current_monitor = None
-    coordinator.async_config_entry_first_refresh = AsyncMock()
-    coordinator.async_setup_streaming = AsyncMock()
-    coordinator.async_shutdown = AsyncMock()
-
-    with (
-        patch("custom_components.span_panel.async_register_commands"),
-        patch("custom_components.span_panel.SpanMqttClient", return_value=client),
-        patch("custom_components.span_panel.SpanPanelCoordinator", return_value=coordinator),
-        patch(
-            "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
-        ),
-        patch("custom_components.span_panel.PLATFORMS", [Platform.SWITCH]),
-    ):
-        assert await hass.config_entries.async_setup(entry.entry_id) is True
-        await hass.async_block_till_done()
-        try:
-            yield entry
-        finally:
-            await hass.config_entries.async_unload(entry.entry_id)
-            await hass.async_block_till_done()
+    options: dict[str, object] = {CONTROL_LOCK_TIMEOUT: timeout}
+    if mode is not None:
+        options[CONTROL_MODE] = mode.value
+    return switch_platform_setup(
+        hass, v2_entry(serial=SERIAL, entry_id="entry-control-lock", options=options)
+    )
 
 
 def _lock(entry: MockConfigEntry) -> ControlLock:
@@ -120,6 +71,14 @@ def _lock(entry: MockConfigEntry) -> ControlLock:
     return lock
 
 
+def _lock_switch(hass: HomeAssistant) -> SpanPanelControlLockSwitch:
+    """Return the live switch entity that arms and disarms the lock."""
+    (platform,) = async_get_platforms(hass, DOMAIN)
+    switch = platform.entities[LOCK_ENTITY]
+    assert isinstance(switch, SpanPanelControlLockSwitch)
+    return switch
+
+
 async def _reload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
@@ -127,9 +86,7 @@ async def _reload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
 
 async def _arm(hass: HomeAssistant) -> None:
     """Arm through the service, so the entity writes its own state."""
-    await hass.services.async_call(
-        "switch", "turn_on", {"entity_id": LOCK_ENTITY}, blocking=True
-    )
+    await hass.services.async_call("switch", "turn_on", {"entity_id": LOCK_ENTITY}, blocking=True)
 
 
 async def _disarm(hass: HomeAssistant) -> None:
@@ -200,6 +157,47 @@ async def test_a_pending_auto_relock_survives_a_reload(hass: HomeAssistant) -> N
 
         assert _lock(entry).armed is False
         assert _lock(entry).relock_in_seconds == pytest.approx(1800, abs=5)
+
+
+# ---------- across an entity-id edit ----------
+
+
+@pytest.mark.asyncio
+async def test_an_id_edit_leaves_the_lock_open_and_its_relock_due(hass: HomeAssistant) -> None:
+    """Core changes the switch's id in place: nothing is restored and the countdown runs on.
+
+    Removed and added again, the switch read its armed state back from what the
+    removal had just stored and scheduled a fresh write for the deadline. In
+    place it is the same switch: the lock stays as it was, the relock write it
+    already scheduled falls due when it always would have, and that write lands
+    under the new id, because the switch writes under the id it has by then.
+    """
+    async with _panel(hass, timeout=1) as entry:
+        await _disarm(hass)
+        due = _lock(entry).relock_in_seconds
+        assert due is not None
+        assert due == pytest.approx(60, abs=5)
+
+        with watch_add_and_remove(_lock_switch(hass)) as calls:
+            er.async_get(hass).async_update_entity(LOCK_ENTITY, new_entity_id=EDITED_LOCK_ENTITY)
+            await hass.async_block_till_done()
+
+        assert calls.count == (0, 0)
+        assert _lock(entry).armed is False
+        assert _lock(entry).relock_in_seconds == pytest.approx(due, abs=5)
+        assert hass.states.get(LOCK_ENTITY) is None
+        state = hass.states.get(EDITED_LOCK_ENTITY)
+        assert state is not None
+        assert state.state == STATE_OFF
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=90))
+        await hass.async_block_till_done()
+
+        assert _lock(entry).armed is True
+        state = hass.states.get(EDITED_LOCK_ENTITY)
+        assert state is not None
+        assert state.state == STATE_ON
+        assert hass.states.get(LOCK_ENTITY) is None
 
 
 # ---------- the state before there is one to restore ----------
@@ -369,3 +367,142 @@ async def test_the_lock_stays_operable_when_the_transport_dies(hass: HomeAssista
         assert state is not None
         assert state.state == STATE_ON
         assert _lock(entry).armed is True
+
+
+# ---------- while control is disabled ----------
+
+
+def _registry_row(hass: HomeAssistant) -> er.RegistryEntry:
+    row = er.async_get(hass).async_get(LOCK_ENTITY)
+    assert row is not None
+    return row
+
+
+@pytest.mark.asyncio
+async def test_disabling_control_stops_creating_the_lock_switch_and_keeps_its_registry_entry(
+    hass: HomeAssistant,
+) -> None:
+    """The lock switch is a control entity like the others, so `disabled` treats it as one.
+
+    Not created, and not removed: its registry entry stays, with its entity id
+    and unique id, for when control comes back. The lock object the gate holds
+    is then disarmed, as for an entry with no lock, because the gate refuses
+    every command under `disabled` before it consults the lock.
+    """
+    async with _panel(hass, timeout=0, mode=ControlMode.ALL_USERS) as entry:
+        before = _registry_row(hass)
+
+        await set_control_mode(hass, entry, ControlMode.DISABLED)
+
+        after = _registry_row(hass)
+        assert (after.id, after.entity_id, after.unique_id) == (
+            before.id,
+            before.entity_id,
+            before.unique_id,
+        )
+        assert after.unique_id == f"span_{SERIAL}_control_lock"
+        # What Core shows for a registry entry with no entity behind it, as it
+        # does for every other control under `disabled`.
+        state = hass.states.get(LOCK_ENTITY)
+        assert state is not None
+        assert state.state == STATE_UNAVAILABLE
+        assert state.attributes.get(ATTR_RESTORED) is True
+        assert _lock(entry).armed is False
+
+
+@pytest.mark.parametrize(
+    ("timeout", "leave_it", "state", "relock_in_seconds"),
+    [
+        pytest.param(0, _arm, STATE_ON, None, id="armed"),
+        pytest.param(0, _disarm, STATE_OFF, None, id="disarmed"),
+        pytest.param(30, _disarm, STATE_OFF, 1800, id="disarmed_with_a_relock_due"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_turning_control_back_on_brings_the_same_lock_switch_back_as_it_was(
+    hass: HomeAssistant,
+    timeout: float,
+    leave_it: Callable[[HomeAssistant], Awaitable[None]],
+    state: str,
+    relock_in_seconds: float | None,
+) -> None:
+    """The same registry entry, entity id, name and area, armed or disarmed as it was left, with any relock still due.
+
+    Home Assistant keeps the state of an entity that stopped being created, and
+    the switch restores from it exactly as it does across a reload.
+    """
+    async with _panel(hass, timeout=timeout, mode=ControlMode.ALL_USERS) as entry:
+        await leave_it(hass)
+        garage = ar.async_get(hass).async_create("Garage")
+        er.async_get(hass).async_update_entity(LOCK_ENTITY, name="Breaker lock", area_id=garage.id)
+        before = _registry_row(hass)
+
+        await set_control_mode(hass, entry, ControlMode.DISABLED)
+        await set_control_mode(hass, entry, ControlMode.ALL_USERS)
+
+        after = _registry_row(hass)
+        assert (after.id, after.entity_id, after.unique_id, after.name, after.area_id) == (
+            before.id,
+            before.entity_id,
+            before.unique_id,
+            "Breaker lock",
+            garage.id,
+        )
+        restored = hass.states.get(LOCK_ENTITY)
+        assert restored is not None
+        assert restored.state == state
+        assert restored.attributes.get(ATTR_RESTORED) is None
+        assert _lock(entry).armed is (state == STATE_ON)
+        assert _lock(entry).relock_in_seconds == (
+            None if relock_in_seconds is None else pytest.approx(relock_in_seconds, abs=5)
+        )
+
+
+@pytest.mark.asyncio
+async def test_turning_control_on_with_a_lock_timeout_in_one_save_creates_the_lock_armed(
+    hass: HomeAssistant,
+) -> None:
+    """The form shows the lock timeout as soon as a control mode is chosen, so both arrive together.
+
+    One options change, as one save makes it, and one reload: the lock switch
+    the entry never had is created, armed as the feature promises.
+    """
+    async with _panel(hass, timeout=-1, mode=ControlMode.DISABLED) as entry:
+        assert er.async_get(hass).async_get(LOCK_ENTITY) is None
+
+        hass.config_entries.async_update_entry(
+            entry,
+            options={
+                **entry.options,
+                CONTROL_MODE: ControlMode.ADMIN_ONLY.value,
+                CONTROL_LOCK_TIMEOUT: 0.0,
+            },
+        )
+        await hass.async_block_till_done()
+
+        assert entry.runtime_data.control_policy.lock_enabled is True
+        assert _lock(entry).armed is True
+        state = hass.states.get(LOCK_ENTITY)
+        assert state is not None
+        assert state.state == STATE_ON
+
+
+@pytest.mark.asyncio
+async def test_a_restart_while_control_is_disabled_keeps_the_lock_state_for_later(
+    hass: HomeAssistant,
+) -> None:
+    """A lock left disarmed before a restart with control off is still disarmed once control is back."""
+    mock_restore_cache_with_extra_data(
+        hass,
+        ((State(LOCK_ENTITY, STATE_OFF), {}),),
+    )
+
+    async with _panel(hass, timeout=0, mode=ControlMode.DISABLED) as entry:
+        assert _lock(entry).armed is False
+
+        await set_control_mode(hass, entry, ControlMode.ALL_USERS)
+
+        assert _lock(entry).armed is False
+        restored = hass.states.get(LOCK_ENTITY)
+        assert restored is not None
+        assert restored.state == STATE_OFF

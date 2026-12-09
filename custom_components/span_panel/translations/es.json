@@ -1,17 +1,20 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Span Panel ya esta configurado. Solo una configuración es posible.",
+      "already_configured": "Este SPAN Panel ya está configurado.",
       "cannot_connect": "No se logró establecer conexión con Span Panel",
       "host_not_set": "No se ha definido la dirección del panel; reinicie la configuración.",
-      "no_devices_found": "No se hallaron aparatos en la red",
       "no_host": "No se proporcionó una dirección de host desde el complemento.",
       "no_serial": "No se pudo determinar el número de serie del panel.",
+      "not_ipv4_address": "El panel se descubrió en una dirección que no es IPv4, y el descubrimiento solo admite direcciones IPv4. Agregue el panel manualmente con su dirección IPv4 o su nombre de host.",
+      "not_span_panel": "Ningún panel SPAN con firmware v2 respondió en esta dirección. Compruebe que el panel esté encendido y accesible.",
+      "panel_firmware_flat": "Este panel usa el firmware spanos2, que publica el antiguo esquema eBus plano. Actualice el firmware del panel y luego vuelva a intentarlo.",
+      "reauth_failed": "Ese SPAN Panel ya no está configurado, así que no había nada que volver a autenticar.",
       "reauth_successful": "Autenticación exitosa.",
-      "reconfigure_successful": "Host actualizado exitosamente.",
       "unique_id_mismatch": "El panel en esta dirección tiene un número de serie diferente. No puede cambiar a un panel diferente durante la reconfiguración.",
       "v1_not_supported": "El firmware v1 no es compatible. Actualice el firmware de su panel a v2.",
-      "feed_no_circuits": "El panel de origen aún no tiene circuitos para elegir. Inténtelo de nuevo cuando se haya conectado."
+      "feed_no_circuits": "El panel de origen aún no tiene circuitos para elegir. Inténtelo de nuevo cuando se haya conectado.",
+      "no_devices_found": "No hay ningún panel que añadir: la cuenta de SPAN no tiene ninguno o no se eligió ninguno."
     },
     "error": {
       "ca_leaf_mismatch": "El certificado que sirve este panel no está firmado por la autoridad que ha publicado. Compruebe que el puerto HTTPS es correcto y que nada intercepta la conexión, y vuelva a intentarlo.",
@@ -22,7 +25,9 @@
       "fqdn_registration_failed": "No se pudo registrar el nombre de dominio en el panel o el certificado TLS no se actualizó a tiempo.",
       "host_required": "Se requiere host",
       "https_port_is_plaintext": "El puerto 80 es el puerto HTTP sin cifrar. Introduzca el puerto en el que el panel sirve TLS — 443 salvo que algo lo haya movido.",
+      "https_port_unreachable": "No se pudo establecer una conexión TLS en el puerto HTTPS {https_port}, por lo que no había ningún certificado que comprobar con la autoridad que ha publicado el panel. Compruebe que el panel sirve TLS en ese puerto — 443 salvo que algo lo haya movido — y vuelva a intentarlo.",
       "invalid_auth": "Autenticación invalida",
+      "panel_firmware_flat": "Este panel usa el firmware spanos2, que publica el antiguo esquema eBus plano. Actualice el firmware del panel y luego vuelva a intentarlo.",
       "panel_not_ready": "El panel aún no está listo para registrar Home Assistant, normalmente porque todavía se está iniciando. Espere un momento e intente de nuevo.",
       "passphrase_unavailable": "El panel no puede emitir credenciales porque su frase de contraseña aún no está disponible. Esto no significa que se haya introducido una frase de contraseña incorrecta. Espere unos minutos e intente de nuevo.",
       "rate_limited": "El panel está limitando los intentos de registro. Intente de nuevo en {retry_after} segundos.",
@@ -62,9 +67,9 @@
           "entity_naming_pattern": "Patrón de nomenclatura"
         },
         "data_description": {
-          "entity_naming_pattern": "Los nombres amigables usan etiquetas de circuito del panel. Los nombres basados en pestañas usan números de pestaña de interruptor para IDs de entidad estables."
+          "entity_naming_pattern": "Ambas opciones construyen el ID de cada entidad nueva una sola vez, cuando se crea: los nombres de circuito a partir del nombre del circuito en la app de SPAN, los números de circuito a partir de la posición de su interruptor. Los nombres mostrados siguen a la app de SPAN en ambos casos."
         },
-        "description": "Elija cómo se nombran las entidades relacionadas con circuitos en Home Assistant.",
+        "description": "Elija cómo se construyen los ID de entidad de las entidades de circuito nuevas.",
         "title": "Nomenclatura de entidades de circuito"
       },
       "choose_v2_auth": {
@@ -488,17 +493,38 @@
     "adopted_control_not_delivered": {
       "message": "La escritura de {property} en {device} no se pudo entregar al panel: {reason}. Se rechazó en lugar de ponerse en cola, por lo que el valor no ha cambiado ni cambiará más tarde."
     },
+    "package_ratings_not_published": {
+      "message": "El panel no publica una capacidad de interruptor para este circuito, por lo que no se pueden copiar capacidades de la app de SPAN para él."
+    },
+    "package_ratings_no_service_rating": {
+      "message": "El panel no publica una capacidad de servicio, por lo que las capacidades copiadas de la app de SPAN no se pueden comprobar con ella."
+    },
+    "package_ratings_not_arrived": {
+      "message": "El panel no ha informado la capacidad de este circuito, su espacio de interruptor o su capacidad de servicio, con los que se comprueban las capacidades copiadas, por lo que no se pueden comprobar."
+    },
+    "package_ratings_panel_describes_breakers": {
+      "message": "Este panel publica cada circuito de un interruptor de varias cargas con su propia capacidad, y el monitoreo de corriente juzga los circuitos que comparten un medidor según esas capacidades, por lo que no hay capacidades que copiar de la app de SPAN."
+    },
+    "package_ratings_spaces": {
+      "message": "Solo se pueden copiar capacidades de la app de SPAN para un circuito que ocupa uno o dos espacios de interruptor."
+    },
+    "package_ratings_not_two": {
+      "message": "Introduce ambas capacidades en el orden en que las muestra la app de SPAN, como [20, 30] para 20-30A, o solo la capacidad del panel para borrarlas."
+    },
+    "package_ratings_first_not_panel": {
+      "message": "La primera capacidad debe ser los {panel_rating} A que el panel publica para este circuito. Introduce las capacidades en el orden en que las muestra la app de SPAN."
+    },
+    "package_ratings_above_service_rating": {
+      "message": "Las capacidades copiadas de la app de SPAN suman más que la capacidad de servicio del panel, de {service_rating} A."
+    },
+    "package_ratings_circuit_unknown": {
+      "message": "Este panel no tiene ningún circuito con ese identificador."
+    },
     "circuit_priority_failed": {
       "message": "Se rechazó el cambio de prioridad para {circuit}: {reason}. No se envió nada al panel, por lo que la prioridad no ha cambiado."
     },
     "circuit_priority_not_delivered": {
       "message": "El cambio de prioridad para {circuit} no se pudo entregar al panel: {reason}. Se rechazó en lugar de ponerse en cola, por lo que la prioridad no ha cambiado."
-    },
-    "circuit_setting_failed": {
-      "message": "El cambio de {setting} para {circuit} fue rechazado: {reason}. El ajuste no ha cambiado."
-    },
-    "circuit_setting_not_delivered": {
-      "message": "El cambio de {setting} para {circuit} no se aplicó: {reason}. El panel sigue mostrando el ajuste anterior."
     },
     "circuit_relay_failed": {
       "message": "Se rechazó el comando del interruptor para {circuit}: {reason}. No se envió nada al panel, por lo que el interruptor no ha cambiado de posición."
@@ -567,13 +593,22 @@
       "message": "La entidad {entity_id} pertenece a un SPAN Panel distinto de la entrada de configuración {config_entry_id}. Omita config_entry_id o indique el panel propio de la entidad."
     },
     "monitoring_not_enabled": {
-      "message": "Ningún SPAN Panel tiene el monitoreo de corriente habilitado."
+      "message": "El monitoreo de corriente está desactivado en este SPAN Panel. Actívelo antes de cambiar sus umbrales."
+    },
+    "monitoring_panel_not_loaded": {
+      "message": "El SPAN Panel no está cargado, por lo que su monitoreo de corriente, y las capacidades con las que lo evalúa, no se pueden leer ni cambiar."
+    },
+    "monitoring_panel_unknown": {
+      "message": "Ningún SPAN Panel tiene la entrada de configuración {config_entry_id}, por lo que no hay monitoreo que leer ni cambiar."
     },
     "panel_auth_failed": {
       "message": "La autenticación con el SPAN Panel falló. Por favor vuelva a autenticarse."
     },
     "panel_connection_failed": {
       "message": "Error al conectar con el SPAN Panel en {host}."
+    },
+    "panel_firmware_flat": {
+      "message": "El SPAN Panel {panel} usa el firmware spanos2, que publica el antiguo esquema eBus plano; actualice el firmware del panel y este se reconectará por sí solo"
     },
     "panel_not_ready": {
       "message": "El SPAN Panel no está listo. Por favor verifique que el panel esté en línea."
@@ -619,6 +654,12 @@
     },
     "unvalidated_hardware_no_model": {
       "message": "La versión de hardware {version} con un modelo desconocido no ha sido validada con esta versión de la integración."
+    },
+    "circuit_setting_failed": {
+      "message": "El cambio de {setting} para {circuit} fue rechazado: {reason}. El ajuste no ha cambiado."
+    },
+    "circuit_setting_not_delivered": {
+      "message": "El cambio de {setting} para {circuit} no se aplicó: {reason}. El panel sigue mostrando el ajuste anterior."
     },
     "history_no_cloud_panels": {
       "message": "No hay cargado ningún panel SPAN conectado a través de la nube de SPAN ni con una cuenta de SPAN vinculada. La exportación del historial necesita una de las dos cosas."
@@ -738,8 +779,8 @@
     },
     "entity_naming_pattern": {
       "options": {
-        "circuit_numbers": "Números de Circuito (ej., span_panel_circuit_15_power)",
-        "friendly_names": "Nombres Amigables (ej., span_panel_cocina_tomacorrientes_power)"
+        "circuit_numbers": "Números de circuito (ej., span_panel_circuit_15_power)",
+        "friendly_names": "Nombres de circuito (ej., span_panel_cocina_tomacorrientes_power)"
       }
     },
     "history_resolution": {
@@ -763,7 +804,7 @@
       "fields": {
         "circuit_id": {
           "name": "Circuito",
-          "description": "La entidad del sensor de potencia del circuito."
+          "description": "El circuito: su sensor de corriente, cualquier otra de sus entidades o su identificador de circuito."
         },
         "continuous_threshold_pct": {
           "name": "Umbral continuo (%)",
@@ -797,7 +838,39 @@
       "fields": {
         "circuit_id": {
           "name": "Circuito",
-          "description": "La entidad del sensor de potencia del circuito."
+          "description": "El circuito: su sensor de corriente, cualquier otra de sus entidades o su identificador de circuito."
+        },
+        "config_entry_id": {
+          "name": "Entrada de configuración",
+          "description": "Id de entrada de configuración opcional. Solo necesario cuando hay más de un SPAN Panel configurado."
+        }
+      }
+    },
+    "set_circuit_package_ratings": {
+      "name": "Establecer capacidades del paquete del circuito",
+      "description": "Copiar de la app de SPAN las capacidades de un interruptor tándem, en el orden en que las muestra (20-30A es [20, 30]), para que el monitoreo de corriente juzgue el espacio del circuito según ambos interruptores juntos. La primera debe ser la capacidad que el panel publica para el circuito, y solo la capacidad del panel las borra. El sensor de capacidad del interruptor sigue mostrando la capacidad del panel. Solo se ofrece para un circuito en uno o dos espacios de interruptor, con ambos interruptores juntos sin superar la capacidad de servicio del panel, y no en un panel que publica cada circuito de un interruptor de varias cargas con su propia capacidad. Una copia para un circuito que ocupa dos espacios se guarda pero no se aplica, porque el panel informa solo el promedio de las dos fases de ese circuito, lo que puede ocultar una fase sobrecargada.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuito",
+          "description": "El circuito: su sensor de corriente, cualquier otra de sus entidades o su identificador de circuito."
+        },
+        "package_ratings_a": {
+          "name": "Capacidades del paquete (A)",
+          "description": "Las capacidades de los interruptores tal como la app de SPAN muestra este circuito, de la primera a la última, en amperios enteros: [20, 30] para 20-30A. La primera es la capacidad que publica el panel. Un circuito en uno o dos espacios de interruptor admite una copia; la de uno que ocupa dos espacios se guarda pero no se aplica, porque el panel informa solo el promedio de sus dos fases."
+        },
+        "config_entry_id": {
+          "name": "Entrada de configuración",
+          "description": "Id de entrada de configuración opcional. Solo necesario cuando hay más de un SPAN Panel configurado."
+        }
+      }
+    },
+    "clear_circuit_package_ratings": {
+      "name": "Borrar capacidades del paquete del circuito",
+      "description": "Eliminar las capacidades copiadas de la app de SPAN para un circuito, de modo que el monitoreo de corriente lo juzgue según la capacidad de interruptor que publica el panel.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuito",
+          "description": "El circuito: su sensor de corriente, cualquier otra de sus entidades o su identificador de circuito."
         },
         "config_entry_id": {
           "name": "Entrada de configuración",
@@ -1085,7 +1158,8 @@
         "abort": {
           "entry_gone": "Ese SPAN Panel ya no está configurado.",
           "ca_unreadable": "No se ha podido leer la autoridad de certificación del panel. Compruebe que el panel es accesible e inténtelo de nuevo.",
-          "ca_leaf_mismatch": "El certificado que sirve este panel no está firmado por la autoridad que ha publicado, por lo que esa autoridad no se ha ofrecido para su aceptación y no se ha cambiado nada. Compruebe que el puerto HTTPS es correcto y que nada intercepta la conexión, y vuelva a intentarlo."
+          "ca_leaf_mismatch": "El certificado que sirve este panel no está firmado por la autoridad que ha publicado, por lo que esa autoridad no se ha ofrecido para su aceptación y no se ha cambiado nada. Compruebe que el puerto HTTPS es correcto y que nada intercepta la conexión, y vuelva a intentarlo.",
+          "broker_port_unreachable": "No se pudo establecer una conexión TLS en el puerto {broker_port} del broker del panel, por lo que la autoridad que ha publicado no se ha podido comprobar con el certificado que sirve; esa autoridad no se ha ofrecido para su aceptación y no se ha cambiado nada. Compruebe que el panel es accesible y está encendido, y vuelva a intentarlo."
         }
       }
     },
@@ -1101,7 +1175,8 @@
         "abort": {
           "entry_gone": "Ese SPAN Panel ya no está configurado.",
           "ca_unreadable": "No se ha podido leer la autoridad de certificación del panel. Compruebe que el panel es accesible e inténtelo de nuevo.",
-          "ca_leaf_mismatch": "El certificado que sirve este panel no está firmado por la autoridad que publicó, por lo que esa autoridad no se le ha ofrecido para aceptar y no se ha cambiado nada. Compruebe que el puerto HTTPS es correcto y que nada intercepta la conexión, e inténtelo de nuevo."
+          "ca_leaf_mismatch": "El certificado que sirve este panel no está firmado por la autoridad que publicó, por lo que esa autoridad no se le ha ofrecido para aceptar y no se ha cambiado nada. Compruebe que el puerto HTTPS es correcto y que nada intercepta la conexión, e inténtelo de nuevo.",
+          "broker_port_unreachable": "No se pudo establecer una conexión TLS en el puerto {broker_port} del broker del panel, por lo que la autoridad que ha publicado no se ha podido comprobar con el certificado que sirve; esa autoridad no se ha ofrecido para su aceptación y no se ha cambiado nada. Compruebe que el panel es accesible y está encendido, y vuelva a intentarlo."
         }
       }
     },
@@ -1124,6 +1199,18 @@
     "unvalidated_hardware_no_model": {
       "title": "Hardware del SPAN Panel no validado con esta versión",
       "description": "La versión de hardware {version} con un modelo desconocido no ha sido validada con esta versión de la integración. La configuración se ha detenido y no se crean entidades para este panel."
+    },
+    "panel_firmware_flat": {
+      "title": "El firmware del SPAN Panel necesita una actualización",
+      "description": "{panel} usa el firmware spanos2, que publica el antiguo esquema eBus plano con el que esta integración ya no es compatible. Actualice el firmware del panel; el panel se reconectará por sí solo una vez actualizado."
+    },
+    "circuit_devices_converted": {
+      "title": "Los circuitos del SPAN Panel ahora tienen sus propios dispositivos",
+      "description": "Cada circuito de {panel} es ahora un dispositivo propio bajo el panel, con el nombre que el circuito tiene en la app de SPAN, y sus entidades se nombran por lo que miden, como Power. Ningún ID de entidad ha cambiado, por lo que las automatizaciones, los scripts y los paneles de control que usan IDs de entidad siguen funcionando.\n\n**Nombres mostrados que cambiaron:**\n\n{renamed}\n\n**Áreas trasladadas al dispositivo del circuito**, de modo que las entidades de un circuito comparten ahora una misma área:\n\n{area_changes}\n\n**Circuitos cuyas áreas se dejaron como estaban**, porque el interruptor de su disyuntor no tiene área. Sus entidades se muestran sin el nombre del circuito. Para recuperarlo, asigne un área al dispositivo del circuito y quite las áreas propias de las entidades, sabiendo que el interruptor del disyuntor pasa entonces también a esa área, donde lo alcanza un apagado de toda el área.\n\n{circuits_left_in_areas}\n\nLas plantillas que leen el dispositivo de una entidad, como `device_name` o `device_entities`, ven ahora el dispositivo del circuito en lugar del panel. Ignore este aviso una vez que lo haya leído."
+    },
+    "breaker_switch_in_area": {
+      "title": "Un interruptor de disyuntor del SPAN Panel se ha unido a un área",
+      "description": "{switch} es un nuevo interruptor de disyuntor en un circuito cuyo dispositivo está en {area}, por lo que el interruptor también está en {area}. Una acción sobre toda el área, como apagar todo en {area}, apaga ahora este disyuntor. Para mantenerlo fuera de esas acciones, asigne al interruptor un área propia distinta o quite el área del dispositivo de su circuito. Ignore este aviso una vez que lo haya leído."
     },
     "cloud_fields_unavailable": {
       "title": "No disponible a través de la nube de SPAN",

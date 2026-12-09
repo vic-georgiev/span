@@ -4,20 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, TypedDict
 
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+import probatio as vol
 from span_panel_api import shared_meter_groups
-import voluptuous as vol
 
 from .cloud.link import CONF_RESERVED_BREAKERS, async_linked_cloud_panel, cloud_account
 from .cloud.names import record_rename
 from .cloud.snapshot import first_space_for
 from .const import CONF_CLOUD_MODEL, DOMAIN
+from .control_access import control_access
 from .control_gate import ControlMode
+from .current_monitor import MonitoredCircuit, monitored_circuits
 from .energy_orientation import circuit_is_generation
 from .entity_resolver import entity_id_in_entry
 from .helpers import (
@@ -30,9 +32,20 @@ from .helpers import (
 )
 from .house import children, feed_to_options, house_feeds, loaded_panels, roots
 from .id_builder import build_binary_sensor_unique_id, match_circuit_id
+from .package_ratings import (
+    circuit_package_ratings_form,
+    package_ratings_payload,
+    panel_describes_breakers,
+)
 from .runtime import SpanPanelRuntimeData, loaded_runtime_data
 from .solar_topology import SolarTopology, solar_topology
-from .util import SUB_DEVICE_BESS, classify_sub_device_identifier, pv_device_ref
+from .util import (
+    SUB_DEVICE_BESS,
+    circuit_device,
+    classify_sub_device_identifier,
+    device_display_name,
+    pv_device_ref,
+)
 from .websocket_adopted import handle_adopted_curate, handle_adopted_list
 from .websocket_panel import resolve_panel_device
 
@@ -242,7 +255,6 @@ def handle_house(
         vol.Required("device_id"): str,
     }
 )
-@websocket_api.require_admin
 @websocket_api.async_response
 async def handle_panel_topology(
     hass: HomeAssistant,
@@ -251,9 +263,22 @@ async def handle_panel_topology(
 ) -> None:
     """Return the full panel topology with entity mappings.
 
-    Admin users must pass the HA device registry ID for the **main SPAN panel**
-    device only (not a sub-device). Returns panel metadata, circuits with
-    tabs/entity mappings, and sub-devices -- every kind
+    **Any logged-in user may ask, administrator or not.** The sidebar dashboard
+    and the card read it for whoever is viewing them, and a user who is not an
+    administrator sees the dashboard whenever its Admin Users Only option is
+    off. What it carries is the panel's layout, what the panel publishes about
+    each circuit and device, the ratings current monitoring judges each circuit
+    against, and the registry IDs that tie them together; no host, credential
+    or certificate is in it. Whether a control it names may be operated is
+    decided by the control policy and by Home Assistant's permissions when the
+    control is used, not here; `control_access` carries their answer for the
+    user asking, so the card can disable the controls that user would be
+    refused. See `control_access`.
+
+    The caller passes the HA device registry ID for the **main SPAN panel**
+    device only (not a sub-device or a circuit's device). Returns panel
+    metadata, circuits with tabs/entity mappings and the registry ID of each
+    circuit's own device, and sub-devices -- every kind
     `classify_sub_device_identifier` names, which is BESS, MID, EVSE and PV.
     A PV sub-device also carries a `solar` block, the inverter it describes and
     the circuit reading that is its power; see `solar_topology`.
@@ -271,10 +296,6 @@ async def handle_panel_topology(
         return
     coordinator = runtime_data.coordinator
     snapshot = coordinator.data
-
-    if snapshot is None:
-        connection.send_error(msg["id"], "no_data", "SPAN Panel has not yet provided any data")
-        return
 
     # Build entity lookup grouped by device_id for sub-device section.
     entity_registry = er.async_get(hass)
@@ -297,8 +318,9 @@ async def handle_panel_topology(
         panel_entities["panel_status"] = panel_status_entity
 
     # Single pass over all entities to build circuit_id to role to entity_id
-    # map. EVSE feed circuit sensors live on the EVSE sub-device, so we
-    # search all entities for the config entry, not just panel-device ones.
+    # map. A circuit's entities live on the circuit's own device, and an EVSE
+    # feed circuit's sensors on the EVSE sub-device, so we search all entities
+    # for the config entry, whatever device each is on.
     circuit_ids = set(snapshot.circuits)
     entity_map = _build_circuit_entity_map(circuit_ids, all_entities)
     # The `power` role of every circuit, for the `solar` blocks below.
@@ -310,14 +332,45 @@ async def handle_panel_topology(
     meter_group = _group_of(shared_meter_groups(snapshot.circuits))
     relay_group = _group_of(shared_relay_groups(snapshot.circuits))
 
+    # What each shared meter is judged against, from the monitor's own points so
+    # the capacity rule runs in one place; the card reads it and adds nothing up.
+    points = monitored_circuits(
+        snapshot, lambda cid: coordinator.package_rating_manager.resolve(cid, snapshot)
+    )
+    meter_groups = {
+        point.point_id: _meter_group_record(point)
+        for point in points.values()
+        if point.basis == "group"
+    }
+
+    # Whether the panel describes its multi-load breakers, asked once: it says
+    # whether the panel takes package ratings at all, and no circuit's form is
+    # named where it does not.
+    describes_breakers = panel_describes_breakers(snapshot)
+
     # Build circuits section.
     circuits: dict[str, dict[str, Any]] = {}
+    # Every relay switch and priority select offered below, which
+    # `control_access` checks the user's permissions against.
+    circuit_controls: list[str] = []
     for circuit_id, circuit in snapshot.circuits.items():
         if circuit_id not in circuit_ids:
             continue
 
         tabs = sorted(circuit.tabs) if circuit.tabs else []
+        rating = coordinator.package_rating_manager.resolve(circuit_id, snapshot)
+        own_device = circuit_device(
+            device_registry, snapshot.serial_number, circuit_id, config_entry_id=config_entry_id
+        )
+        offered = _offered_roles(
+            entity_map.get(circuit_id, {}), circuit, runtime_data.control_policy.mode
+        )
+        circuit_controls.extend(offered[role] for role in _CONTROL_ROLES if role in offered)
         circuits[circuit_id] = {
+            # The circuit's own device, a child of the panel's, by its registry
+            # id; null where the circuit has none. A consumer reads the name and
+            # area Home Assistant holds for the circuit from that device.
+            "device_id": own_device.id if own_device is not None else None,
             "tabs": tabs,
             # A meter without a breaker space publishes no name; it carries the
             # label its entities are named by, so the card never shows it nameless.
@@ -342,7 +395,21 @@ async def handle_panel_topology(
             "relay_state": circuit.relay_state,
             "relay_state_target": circuit.relay_state_target,
             "is_user_controllable": circuit.is_user_controllable,
+            # The breaker's rating is the panel's fact. What current monitoring judges
+            # the circuit against rides beside it, with the package ratings a user
+            # copied from the SPAN app while they are kept and what that copy is:
+            # applied, waiting on a value, or kept on averaged legs and not applied.
             "breaker_rating_a": circuit.breaker_rating_a,
+            "monitoring_rating_a": rating.judged_a,
+            "monitoring_rating_user_set": rating.user_set,
+            "package_ratings_a": package_ratings_payload(rating.package_ratings_a),
+            # Which form a copy of the circuit's package takes, null where none can
+            # be entered, so the card draws a field where the rule offers one and
+            # never decides that by rules of its own.
+            "package_ratings_form": circuit_package_ratings_form(
+                circuit, describes_breakers=describes_breakers
+            ),
+            "package_ratings_state": rating.state,
             # The breaker and what it serves, as the panel declares them, for the
             # circuit's detail view. Null where the panel does not say.
             "protection_functions": (
@@ -369,9 +436,7 @@ async def handle_panel_topology(
             # circuit, because a consumer rendering from this record has no
             # other way to tell a pinned priority from an absent one.
             "is_never_backup": None if circuit.measures_outside_panel else circuit.is_never_backup,
-            "entities": _offered_roles(
-                entity_map.get(circuit_id, {}), circuit, runtime_data.control_policy.mode
-            ),
+            "entities": offered,
         }
 
     # Build sub-devices section from devices linked via via_device_id.
@@ -390,7 +455,8 @@ async def handle_panel_topology(
         sub_device_type = _classify_sub_device(dev)
 
         record: dict[str, Any] = {
-            "name": dev.name,
+            # The name Home Assistant shows for the device, a rename included.
+            "name": device_display_name(dev),
             "type": sub_device_type,
             "manufacturer": dev.manufacturer,
             "model": dev.model,
@@ -437,9 +503,27 @@ async def handle_panel_topology(
             # the panel's identity from here rather than looking up the id it has.
             "panel_device_id": device_entry.id,
             "config_entry_id": config_entry_id,
-            "device_name": device_entry.name,
+            # The name Home Assistant shows for the panel's device: the user's
+            # where they renamed it, else the one the entry was set up with.
+            "device_name": device_display_name(device_entry),
             "panel_entities": panel_entities,
+            # Whether `set_circuit_package_ratings` takes ratings on this panel at
+            # all. False where the panel describes its multi-load breakers: current
+            # monitoring then judges every circuit by the panel's ratings. Each
+            # circuit's `package_ratings_form` says whether it takes a copy, and in
+            # which form.
+            "monitoring_rating_offered": not describes_breakers,
+            # Whether the user asking may operate the panel: by the policy the
+            # gate holds, then by their own permissions over the controls offered
+            # above. The policy is the gate's own object: setup hands one policy
+            # to the gate and to the runtime data, and an options change reloads
+            # both.
+            "control_access": control_access(
+                runtime_data.control_policy, connection.user, circuit_controls
+            ),
             "circuits": circuits,
+            # Each shared meter by the key its members carry in `shared_meter_group`.
+            "shared_meter_groups": meter_groups,
             "sub_devices": sub_devices,
         },
     )
@@ -466,6 +550,32 @@ def _reserved_breakers(
         {"tabs": breaker["tabs"], "name": breaker["name"], "battery_device_id": battery}
         for breaker in breakers
     ]
+
+
+class MeterGroupRecord(TypedDict):
+    """One shared meter in the topology: its members, and what it is rated and judged against.
+
+    `breaker_rating_a` is the capacity of the ratings the panel published and
+    `monitoring_rating_a` the capacity of the ratings its members are judged
+    against, both by `meter_capacity.meter_capacity_a`, and null where unknown.
+    The two are equal and `monitoring_rating_user_set` is false: only a panel that
+    describes its breakers names shared meters, and none of its circuits holds a
+    package copied from the SPAN app.
+    """
+
+    members: list[str]
+    breaker_rating_a: float | None
+    monitoring_rating_a: float | None
+    monitoring_rating_user_set: bool
+
+
+def _meter_group_record(point: MonitoredCircuit) -> MeterGroupRecord:
+    return MeterGroupRecord(
+        members=list(point.members),
+        breaker_rating_a=point.panel_rating_a,
+        monitoring_rating_a=point.rating_a,
+        monitoring_rating_user_set=point.rating_user_set,
+    )
 
 
 def _group_of(groups: Mapping[str, tuple[str, ...]]) -> dict[str, str]:
@@ -520,6 +630,10 @@ def _solar_block(
                 site_power_entity_id,
             )
     return None
+
+
+_CONTROL_ROLES: Final = ("switch", "select")
+"""The roles that name a circuit control: its relay switch and its priority select."""
 
 
 def _offered_roles(

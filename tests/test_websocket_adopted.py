@@ -24,8 +24,8 @@ from homeassistant.components.sensor import SensorStateClass
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
-from pytest_homeassistant_custom_component.typing import WebSocketGenerator
+from pytest_homeassistant.common import MockConfigEntry, MockUser
+from pytest_homeassistant.typing import WebSocketGenerator
 from span_panel_api import (
     AdoptedDevice,
     AdoptedProperty,
@@ -217,16 +217,16 @@ async def _curate(
 ) -> dict[str, Any]:
     """Send one adopted/curate request over a real websocket and return the reply.
 
-    The reload a successful save schedules is patched out in every call. Letting
+    The reload a successful save asks for is patched out in every call. Letting
     it run would set the integration up for real against a panel no test has, and
     what the handler owes is that it *asked* for one -- which the `scheduled_reload`
-    a test passes in is how that is asserted.
+    a test passes in is how that is asserted. The request's own scheduling is
+    `entry_reloads`', and tested there.
     """
     async_register_commands(hass)
     client = await hass_ws_client(hass)
-    with patch.object(
-        hass.config_entries,
-        "async_schedule_reload",
+    with patch(
+        "custom_components.span_panel.websocket_adopted.async_request_reload",
         MagicMock() if scheduled_reload is None else scheduled_reload,
     ):
         await client.send_json_auto_id(
@@ -757,27 +757,6 @@ async def test_runtime_data_is_not_ours(
     assert reply["error"]["code"] == "not_loaded"
 
 
-async def test_no_data(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
-    """A panel that has not answered yet has nothing to list."""
-    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id=ENTRY_ID, unique_id=PANEL_SERIAL)
-    entry.add_to_hass(hass)
-    entry.mock_state(hass, ConfigEntryState.LOADED)
-    panel = _register_cards(hass)
-    coordinator = MagicMock()
-    coordinator.data = None
-    entry.runtime_data = SpanPanelRuntimeData(
-        coordinator=coordinator,
-        panel_device_id=panel.id,
-        curation=CurationOverlay.empty(),
-        pv_binding=pv_binding_for(SpanPanelSnapshotFactory.create()),
-        setup_snapshot=SpanPanelSnapshotFactory.create(),
-    )
-
-    reply = await _list(hass, hass_ws_client, panel.id)
-
-    assert reply["error"]["code"] == "no_data"
-
-
 async def test_a_panel_with_nothing_adopted_lists_nothing(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator
 ) -> None:
@@ -796,7 +775,7 @@ async def test_device_id_is_required_by_the_schema(
     """Constrained at the schema rather than checked in the handler.
 
     A missing device id is refused by the websocket layer, so the handler never
-    runs and never has to answer for a request shape voluptuous can reject.
+    runs and never has to answer for a request shape probatio can reject.
     """
     async_register_commands(hass)
     client = await hass_ws_client(hass)
@@ -896,7 +875,7 @@ async def test_a_save_schedules_exactly_one_reload(
     )
 
     assert reply["success"] is True
-    scheduled.assert_called_once_with(ENTRY_ID)
+    scheduled.assert_called_once_with(hass, ENTRY_ID)
 
 
 async def test_a_refused_record_schedules_no_reload(

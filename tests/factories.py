@@ -48,12 +48,14 @@ class SpanCircuitSnapshotFactory:
         is_240v: bool = False,
         current_a: float | None = None,
         breaker_rating_a: float | None = None,
+        breaker_rating_declared: bool | None = True,
         always_on: bool = False,
         relay_requester: str = "UNKNOWN",
         energy_accum_update_time_s: int = 0,
         instant_power_update_time_s: int = 0,
         relay_state_target: str | None = None,
         priority_target: str | None = None,
+        measures_outside_panel: bool = False,
     ) -> SpanCircuitSnapshot:
         """Create a SpanCircuitSnapshot with reasonable defaults."""
         if tabs is None:
@@ -75,12 +77,14 @@ class SpanCircuitSnapshotFactory:
             is_240v=is_240v,
             current_a=current_a,
             breaker_rating_a=breaker_rating_a,
+            breaker_rating_declared=breaker_rating_declared,
             always_on=always_on,
             relay_requester=relay_requester,
             energy_accum_update_time_s=energy_accum_update_time_s,
             instant_power_update_time_s=instant_power_update_time_s,
             relay_state_target=relay_state_target,
             priority_target=priority_target,
+            measures_outside_panel=measures_outside_panel,
         )
 
     @staticmethod
@@ -225,7 +229,7 @@ class SpanPanelSnapshotFactory:
         wwan_link: bool = False,
         circuits: dict[str, SpanCircuitSnapshot] | None = None,
         battery: SpanBatterySnapshot | None = None,
-        # v1.0 only. Defaults to None so every existing fixture stays a flat panel.
+        # Defaults to None, a panel that declares no MID; a fixture opts in to one.
         mid: SpanMidSnapshot | None = None,
         dominant_power_source: str | None = None,
         grid_state: str | None = None,
@@ -233,6 +237,7 @@ class SpanPanelSnapshotFactory:
         l1_voltage: float | None = None,
         l2_voltage: float | None = None,
         main_breaker_rating_a: int | None = None,
+        upstream_protection_rating_a: int | None = None,
         wifi_ssid: str | None = None,
         vendor_cloud: str | None = None,
         power_flow_battery: float | None = None,
@@ -247,9 +252,8 @@ class SpanPanelSnapshotFactory:
         pv: SpanPVSnapshot | None = None,
         evse: dict[str, SpanEvseSnapshot] | None = None,
         # Defaults True for the same reason the library field does: a panel at the
-        # service entrance is the ordinary case, and flat firmware cannot be
-        # anything else. A fixture opts out to model a chained panel or one behind
-        # an upstream DER.
+        # service entrance is the ordinary case. A fixture opts out to model a
+        # chained panel or one behind an upstream DER.
         lugs_at_service_entrance: bool | None = True,
     ) -> SpanPanelSnapshot:
         """Create a SpanPanelSnapshot with reasonable defaults."""
@@ -288,6 +292,7 @@ class SpanPanelSnapshotFactory:
             l1_voltage=l1_voltage,
             l2_voltage=l2_voltage,
             main_breaker_rating_a=main_breaker_rating_a,
+            upstream_protection_rating_a=upstream_protection_rating_a,
             wifi_ssid=wifi_ssid,
             vendor_cloud=vendor_cloud,
             power_flow_battery=power_flow_battery,

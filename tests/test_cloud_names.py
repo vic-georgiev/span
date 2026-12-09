@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from span_panel_api import SpanMqttClient
 
 from custom_components.span_panel.cloud.link import SUBENTRY_CLOUD_ACCOUNT, cloud_account

@@ -1,20 +1,30 @@
 """Configure test framework."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+import inspect
 import logging
 from pathlib import Path
 import sys
+import traceback
 import types
+from typing import Concatenate, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 import pytest
-from span_panel_api import V2StatusInfo
+from span_panel_api import V2HomieSchema, V2StatusInfo
+
+from custom_components.span_panel.const import DOMAIN
 
 # The real span_panel_api library is used directly (no sys.modules mocking).
 # Individual tests mock SpanMqttClient as needed.
-
-_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
-_CC_DIR = str(Path(_PROJECT_ROOT) / "custom_components")
+#
+# `custom_components.span_panel` imports as this checkout's package with no help:
+# `pythonpath = .` in pytest.ini puts the checkout first on `sys.path`, and the
+# harness's configuration directory (`tests/testing_config`, absent here) holds
+# no `custom_components` of its own to shadow it. The `hass` fixture enables
+# custom integrations by itself.
 
 UPDATE_CAPTURE_FIXTURES = "--update-capture-fixtures"
 
@@ -39,41 +49,93 @@ def update_capture_fixtures(request: pytest.FixtureRequest) -> bool:
     return bool(request.config.getoption(UPDATE_CAPTURE_FIXTURES))
 
 
-def _ensure_span_panel_importable() -> None:
-    """Ensure custom_components.span_panel can be imported.
+UNLINKED_ISSUES_ALLOWED: Final = "unlinked_issues_allowed"
+"""The marker of a test that raises this integration's issues unlinked on purpose.
 
-    The HA test plugin initialises the ``custom_components`` namespace package
-    from a temporary config directory.  When tests that don't use the ``hass``
-    fixture run in isolation, our project's ``custom_components`` directory is
-    never added to the namespace path.  This helper repairs that at call time.
+Such a test stands in for an issue raised before issues were linked to their
+entry, which is what the removal sweep, the schema reconcile and the clears of
+the retired kinds exist to handle.
+"""
+
+_TESTS: Final = Path(__file__).resolve().parent
+_PACKAGE: Final = _TESTS.parent / "custom_components" / "span_panel"
+
+
+def _raised_at(stack: traceback.StackSummary) -> str:
+    """Return where an issue was raised, innermost first.
+
+    The two innermost frames in the integration, so a create that goes through
+    `async_create_entry_issue` names its caller too, or failing those the
+    innermost frame in a test.
     """
-    import importlib
+    here = Path(__file__).resolve()
+    for root, depth in ((_PACKAGE, 2), (_TESTS, 1)):
+        frames = [
+            f"{Path(frame.filename).relative_to(_TESTS.parent)}:{frame.lineno}"
+            for frame in reversed(stack)
+            if Path(frame.filename).is_relative_to(root) and Path(frame.filename) != here
+        ]
+        if frames:
+            return " from ".join(frames[:depth])
+    return "an unknown caller"
 
-    if _PROJECT_ROOT not in sys.path:
-        sys.path.insert(0, _PROJECT_ROOT)
 
-    # If custom_components is already cached in sys.modules (pointing to the
-    # HA temp config dir), extend its __path__ to include our directory.
-    if "custom_components" in sys.modules:
-        cc_mod = sys.modules["custom_components"]
-        if hasattr(cc_mod, "__path__") and _CC_DIR not in list(cc_mod.__path__):
-            cc_mod.__path__.append(_CC_DIR)  # type: ignore[union-attr]
-    else:
-        importlib.import_module("custom_components")
+def recording_unlinked_issues[**P](
+    create: Callable[Concatenate[ir.IssueRegistry, P], ir.IssueEntry], unlinked: list[str]
+) -> Callable[Concatenate[ir.IssueRegistry, P], ir.IssueEntry]:
+    """Wrap the issue registry's create so it records each of this integration's issues raised unlinked.
+
+    Each record is the issue's id and where it was raised. The wrapper passes
+    every argument through unchanged, and reads the three it needs by binding
+    them to `create`'s signature, so it holds however Core spells the call.
+    """
+    signature = inspect.signature(create)
+
+    def linked_or_recorded(
+        registry: ir.IssueRegistry, /, *args: P.args, **kwargs: P.kwargs
+    ) -> ir.IssueEntry:
+        arguments = signature.bind(registry, *args, **kwargs).arguments
+        if arguments["domain"] == DOMAIN and arguments.get("config_entry_id") is None:
+            unlinked.append(
+                f"{arguments['issue_id']} (raised at {_raised_at(traceback.extract_stack())})"
+            )
+        return create(registry, *args, **kwargs)
+
+    return linked_or_recorded
 
 
 @pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    """Enable custom integrations defined in the test dir."""
-    yield
+def every_issue_linked(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test in which one of this integration's issues is raised with no config entry.
 
+    Every issue is linked to its entry, so Home Assistant deletes it with the
+    entry, and an issue raised again without the link comes unlinked. The AST
+    rule in `test_entry_issues` keeps the integration's source on
+    `async_create_entry_issue`; this watches every path the suite actually runs,
+    under whatever spelling reaches the issue registry, since Core's create
+    functions and every other route end in `IssueRegistry.async_get_or_create`.
 
-@pytest.fixture(autouse=True)
-def ensure_custom_components_imported():
-    """Ensure custom_components module is imported before tests run."""
-    _ensure_span_panel_importable()
-    import custom_components.span_panel  # noqa: F401 # pylint: disable=unused-import
-    yield
+    Recorded rather than raised, so code that catches exceptions cannot hide
+    it, and reported when the test finishes. A test that raises unlinked issues
+    on purpose carries `@pytest.mark.unlinked_issues_allowed`.
+    """
+    if request.node.get_closest_marker(UNLINKED_ISSUES_ALLOWED) is not None:
+        yield
+        return
+    unlinked: list[str] = []
+    with patch.object(
+        ir.IssueRegistry,
+        "async_get_or_create",
+        recording_unlinked_issues(ir.IssueRegistry.async_get_or_create, unlinked),
+    ):
+        yield
+    if unlinked:
+        pytest.fail(
+            f"{DOMAIN} issues raised with no config entry: {'; '.join(unlinked)}. Raise them "
+            "through `async_create_entry_issue`, or mark a test that raises unlinked issues on "
+            f"purpose with `@pytest.mark.{UNLINKED_ISSUES_ALLOWED}`.",
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -122,6 +184,28 @@ def async_add_entities():
     return AsyncMock()
 
 
+@pytest.fixture
+def sensor_registry_lookup(hass: HomeAssistant) -> Iterator[MagicMock]:
+    """Answer the entity-registry lookup of sensors built by hand, as for an entity not yet registered.
+
+    For modules that construct sensors directly over a coordinator mock whose
+    `hass` is itself a mock, which the real registry cannot read; they request
+    it with `pytestmark`. The patch reaches further than `sensor_base`: the `er`
+    it names is Home Assistant's own module, so `er.async_get` is replaced for
+    everything while it is active. Started before the `hass` fixture, it would
+    reach that fixture's own registry load and break it. Hence the dependency
+    on `hass`: the patch starts once Home Assistant is set up and ends before it
+    is torn down.
+    """
+    registry = MagicMock()
+    registry.async_get_entity_id.return_value = None
+    with patch(
+        "custom_components.span_panel.sensor_base.er.async_get",
+        return_value=registry,
+    ):
+        yield registry
+
+
 VALIDATED_PANEL_STATUS = V2StatusInfo(
     serial_number="sp3-status-001",
     firmware_version="spanos3/r202639/03",
@@ -131,7 +215,7 @@ VALIDATED_PANEL_STATUS = V2StatusInfo(
 
 
 @pytest.fixture(autouse=True)
-def panel_status(ensure_custom_components_imported: None) -> Iterator[AsyncMock]:
+def panel_status() -> Iterator[AsyncMock]:
     """Answer the unauthenticated status read without touching the network.
 
     Autouse because every test that runs `async_setup_entry` or a credential
@@ -145,3 +229,37 @@ def panel_status(ensure_custom_components_imported: None) -> Iterator[AsyncMock]
         new=AsyncMock(return_value=VALIDATED_PANEL_STATUS),
     ) as status:
         yield status
+
+
+PARENT_CHILD_PANEL_SCHEMA = V2HomieSchema(
+    firmware_version="spanos3/r202639/03",
+    types_schema_hash="0000000000000000",
+    types={},
+    data_model_version="1.0",
+)
+"""What the stand-in for setup's schema read answers unless a test says otherwise."""
+
+FLAT_PANEL_SCHEMA = V2HomieSchema(
+    firmware_version="spanos2/r202603/05",
+    types_schema_hash="0000000000000000",
+    types={},
+    data_model_version=None,
+)
+"""What a panel on spanos2 firmware answers: a schema that publishes no `data_model_version`."""
+
+
+@pytest.fixture(autouse=True)
+def panel_schema() -> Iterator[AsyncMock]:
+    """Answer the unauthenticated schema read without touching the network.
+
+    Autouse for the reason `panel_status` is: every test that runs
+    `async_setup_entry` reaches the read, and the harness refuses the socket it
+    would open. The default is a parent/child schema, so setup proceeds exactly
+    as it did before the read existed; a test about flat firmware sets
+    `return_value` or `side_effect` on the mock this yields.
+    """
+    with patch(
+        "custom_components.span_panel.firmware_schema.get_homie_schema",
+        new=AsyncMock(return_value=PARENT_CHILD_PANEL_SCHEMA),
+    ) as schema:
+        yield schema

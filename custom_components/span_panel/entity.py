@@ -7,13 +7,21 @@ import logging
 from typing import ClassVar
 
 from homeassistant.const import CONF_HOST
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import ChildDeviceInfo, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from span_panel_api import PublishOutcome, SpanPanelSnapshot
+from span_panel_api import PublishOutcome, SpanCircuitSnapshot, SpanPanelSnapshot
 from span_panel_api.exceptions import SpanPanelServerError
 
-from .const import CONF_DEVICE_NAME, DOMAIN
+from .circuit_number_ids import preset_circuit_number_entity_id
+from .circuit_object_ids import (
+    CircuitIdBase,
+    CircuitIdBaseSource,
+    circuit_object_id_base_now,
+    compose_circuit_object_id,
+)
+from .const import CONF_DEVICE_NAME, DOMAIN, USE_CIRCUIT_NUMBERS
 from .control_gate import (
     CONTROL_CALLER,
     async_bind_caller,
@@ -22,7 +30,9 @@ from .control_gate import (
 )
 from .coordinator import SpanPanelCoordinator
 from .field_paths import FieldPathDeclarationMixin
-from .util import snapshot_to_device_info
+from .id_builder import build_circuit_device_identifier
+from .naming import circuit_object_id_suffix
+from .util import circuit_device_info, device_display_name, snapshot_to_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,20 +57,33 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
 
     _attr_has_entity_name = True
 
-    _span_object_id_base: str | None = None
-    """The base Home Assistant composes this entity's id from, when set.
+    _span_id_base_source: CircuitIdBaseSource | None = None
+    """What this entity's id base is worked out from, for a circuit entity on its circuit's device.
 
-    Circuit entities set it from `naming.circuit_object_id_base`; every other
-    entity leaves it None and Core composes from the display name as it
-    always has. Core reads `suggested_object_id` only for an entity that has
-    not preset `entity_id`, which after this release is every entity here.
+    Circuit entities on their circuit's device set it through
+    `_circuit_id_base_source`, and their base is their suffix alone, since
+    Core composes the circuit's name from the device. Every other entity
+    leaves it None and Core composes from the display name as it always has.
+    Core reads `suggested_object_id` only for an entity that has not preset
+    `entity_id`, which is every entity here but one being created in
+    circuit-numbers mode (`_circuit_number_entity_id`). That one's row takes
+    the base from its next add on.
     """
 
     @property
     def suggested_object_id(self) -> str | None:
-        """Hand Core the base, or the stock answer when there is none."""
-        if self._span_object_id_base is not None:
-            return self._span_object_id_base
+        """Hand Core the base, worked out as it asks, or the stock answer when there is none.
+
+        Core asks only as it adds the entity, which is as the entry sets up.
+        Worked out then, from the row as it stands
+        (`circuit_object_ids.circuit_object_id_base_now`), the base is the one
+        the id the entity already has calls for, not one fixed when the entity
+        was built. An edit to the id does not ask: Core changes the id in place
+        (`async_entity_id_changed`), and the listener that keeps circuit bases
+        current stores the base the edited id calls for.
+        """
+        if self._span_id_base_source is not None:
+            return circuit_object_id_base_now(self.coordinator.hass, self._span_id_base_source)
         return super().suggested_object_id
 
     _residual_field_paths: ClassVar[tuple[str, ...]] = ()
@@ -134,7 +157,9 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
         user sees is `failed_key` / `not_delivered_key` with `placeholders`,
         which is why the reason is added here rather than at each call site: it
         is the one placeholder every one of these messages carries, and the one
-        a caller cannot know before the call.
+        a caller cannot know before the call. A placeholder that names the
+        circuit or device being commanded is `_displayed_device_name`'s answer,
+        so the message names it as the user's device list does.
 
         Returns the outcome for a caller that has something to say about a
         delivered command -- `no_op`, say, or the topic it went to.
@@ -160,6 +185,21 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
 
         return outcome
 
+    def _displayed_device_name(self) -> str:
+        """Return this entity's device as Home Assistant shows it, for a message that names it.
+
+        The user's name for the device, else the one it is registered under
+        (`util.device_display_name`), read from the entity's `device_entry` when
+        the message is built, so a rename made since setup is the name it
+        carries. An added control always has a named device: Core links the
+        device before it adds the entity, and every device a control sits on is
+        registered under a name.
+        """
+        device = self.device_entry
+        if device is None or not (name := device_display_name(device)):
+            raise RuntimeError(f"{self.entity_id} has no named device to report")
+        return name
+
     async def async_added_to_hass(self) -> None:
         """Tell the coordinator which snapshot fields this entity reads.
 
@@ -183,20 +223,45 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
             self.coordinator.async_unregister_field_path_entity(field_path, self.entity_id)
         await super().async_will_remove_from_hass()
 
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Count this entity against its fields under the id Core has just given it.
+
+        Defining this is what has Core change the id of a live entity in place
+        when its id is edited. Home Assistant 2026.11 instead removes and adds
+        again an entity of a custom integration wherever a class in its MRO
+        defines an add or remove hook, as this one defines both, and neither
+        that class nor a subclass of it defines this method, a compatibility
+        path Core says can be removed in 2027.11, when its deprecation period
+        ends. In place, Core has already moved what it keeps for the entity,
+        the restore-state tracking among it, and nothing calls the two hooks
+        above.
+
+        So the field registrations they make are moved here, the one record of
+        this entity's that is keyed on its id, from which the schema Repairs
+        name the entities a field takes down. Everything else an entity here
+        keeps is keyed on its unique id or the panel's wire ids, or reads
+        `self.entity_id` when it is used. The circuit entities' id base is not
+        kept here at all: the listener that keeps it current
+        (`circuit_object_ids.async_keep_circuit_id_bases_current`) reads the
+        edited id in the same registry event.
+        """
+        super().async_entity_id_changed(old_entity_id)
+        for field_path in self._declared_field_paths():
+            self.coordinator.async_unregister_field_path_entity(field_path, old_entity_id)
+            self.coordinator.async_register_field_path_entity(field_path, self.entity_id)
+
     def _source_field_path(self) -> str | None:
         """Return the snapshot field this entity's value comes from, if any.
 
         The description's `field_path`, regardless of `derived`. A
-        `SCHEMA_CONDITIONAL_FIELD` description is exempt from the *producible*
-        gate, which is a statement about the other adapter, not about this
-        entity: the adapter that does produce the field publishes a metadata
-        row for it, that row can come back unresolved, and when it does this
-        entity's reading is a default rather than a measurement — exactly as
-        for a plain declaration.
+        `NO_SOURCE_FIELD` description may name the field it reads; the adapter
+        maps no row for it, so validation never reports it unresolved, and
+        naming it only counts the entity against the field it actually reads.
 
-        `None` for `MULTIPLE_FIELDS` and `NO_SOURCE_FIELD` descriptions, which
-        have no single field to blame, and for the circuit switch, which has no
-        entity description at all.
+        `None` for `MULTIPLE_FIELDS` descriptions and for a `NO_SOURCE_FIELD`
+        description that names nothing, which have no single field to blame,
+        and for the circuit switch, which has no entity description at all.
         """
         description: object = getattr(self, "entity_description", None)
         if isinstance(description, FieldPathDeclarationMixin):
@@ -230,11 +295,11 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
         names them.
 
         `derived` is deliberately not consulted. It says why a path is outside
-        the both-adapters producible gate, which is a fact about the *other*
-        adapter; the adapter running here still resolves the field or fails to.
-        Excluding schema-conditional entities from this probe left them with a
-        default they present as a reading -- the `evse_ev_connected` failure
-        mode, reached by a different route.
+        the producible gate, and a path outside the gate is never in
+        `unresolved_paths`, so consulting it here would add a second statement
+        of the gate's rule that could drift from the first. Keying on the field
+        alone gives the same probe to every entity whose field validation
+        covers; the `evse_ev_connected` failure was an entity excused from it.
         """
         source = self._source_field_path()
         return source is not None and source in self.coordinator.unresolved_paths
@@ -293,3 +358,119 @@ class SpanPanelEntity(CoordinatorEntity[SpanPanelCoordinator]):
         )
         host = coordinator.config_entry.data.get(CONF_HOST)
         return snapshot_to_device_info(snapshot, device_name, host=host)
+
+    @staticmethod
+    def _build_circuit_device_info(
+        coordinator: SpanPanelCoordinator,
+        snapshot: SpanPanelSnapshot,
+        circuit: SpanCircuitSnapshot,
+        circuit_id: str,
+    ) -> ChildDeviceInfo:
+        """Construct the device info of a circuit's own device, a child of the panel's."""
+        return circuit_device_info(
+            snapshot.serial_number,
+            circuit,
+            circuit_id,
+            panel_device_id=coordinator.config_entry.runtime_data.panel_device_id,
+        )
+
+    @staticmethod
+    def _circuit_id_base_source(
+        coordinator: SpanPanelCoordinator,
+        snapshot: SpanPanelSnapshot,
+        circuit: SpanCircuitSnapshot,
+        circuit_id: str,
+        *,
+        domain: str,
+        unique_id: str,
+        id_identifier: str,
+        suffix: str,
+    ) -> CircuitIdBaseSource:
+        """Return what a circuit entity's id base on its circuit's device is worked out from.
+
+        The base is the suffix alone, under which Core composes the id the
+        entity has, as `circuit_object_ids.circuit_object_id_base` finds it,
+        and `suggested_object_id` works it out each time Core asks.
+        `id_identifier` is what the naming flag resolves today, the name ids
+        were built from before the circuit had a device: its tabs in
+        circuit-numbers mode, its name or an unnamed circuit's fallback
+        otherwise.
+
+        What the base is worked out from is recorded with the entry too,
+        under the entity's `domain` and `unique_id`, so the listener can work
+        it out again when the circuit's device or the panel's is renamed in
+        Home Assistant, an area is set on either or on the entity, an area or
+        a floor is renamed, or the entity's id is edited, none of which builds
+        an entity again (`circuit_object_ids.async_keep_circuit_id_bases_current`).
+        """
+        entry = coordinator.config_entry
+        recipe = CircuitIdBase(domain, unique_id, id_identifier, suffix)
+        entry.runtime_data.circuit_id_bases.setdefault(circuit_id, []).append(recipe)
+        return CircuitIdBaseSource(
+            panel_device_id=entry.runtime_data.panel_device_id,
+            config_entry_id=entry.entry_id,
+            serial=snapshot.serial_number,
+            circuit=circuit,
+            circuit_id=circuit_id,
+            recipe=recipe,
+        )
+
+    @staticmethod
+    def _circuit_number_entity_id(
+        coordinator: SpanPanelCoordinator,
+        snapshot: SpanPanelSnapshot,
+        circuit_id: str,
+        *,
+        domain: str,
+        unique_id: str,
+        id_identifier: str,
+        suffix: str,
+    ) -> str | None:
+        """Return the id circuit-numbers mode creates a circuit entity with, or None.
+
+        The circuit's device is named by the circuit, so Core would compose a
+        new entity's id from that name. In circuit-numbers mode the entity is
+        given its circuit number instead: the id Core would compose under the
+        user's entity-id format were the device named `id_identifier`. That is
+        what the naming flag resolves, which in this mode is the circuit's
+        tabs (`Circuit 15`), or its label for a meter with no breaker space to
+        number. It is the identifier the base is read back against
+        (`_circuit_id_base_source`), so the id reads as built from it on every
+        later load.
+
+        None, which leaves the id to Core, in circuit-names mode and for an
+        entity that is not being created: one with a registry row, or one Core
+        remembers deleting (`preset_circuit_number_entity_id`). The suffix is
+        the wording a new entity gets, decided against the number and not the
+        device's name, so a circuit named "Solar Power" is created as
+        `..._circuit_15_power`.
+
+        None as well where the user's entity-id format holds a part the
+        composer does not know, as one saved under a later Home Assistant
+        could. The entity is then created with the id Core composes, which
+        carries the circuit's name, rather than not created at all.
+        """
+        entry = coordinator.config_entry
+        if not entry.options.get(USE_CIRCUIT_NUMBERS, False):
+            return None
+        object_id = compose_circuit_object_id(
+            coordinator.hass,
+            panel_device_id=entry.runtime_data.panel_device_id,
+            circuit_device_identifier=(
+                DOMAIN,
+                build_circuit_device_identifier(snapshot.serial_number, circuit_id),
+            ),
+            device_name=id_identifier,
+            suffix_words=circuit_object_id_suffix(id_identifier, id_identifier, suffix, None),
+            config_entry_id=entry.entry_id,
+        )
+        if object_id is None:
+            _LOGGER.debug(
+                "No circuit-number ID is preset for %s %s: Home Assistant composes its ID",
+                domain,
+                unique_id,
+            )
+            return None
+        return preset_circuit_number_entity_id(
+            coordinator.hass, domain=domain, unique_id=unique_id, object_id=object_id
+        )

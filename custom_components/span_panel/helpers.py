@@ -82,8 +82,10 @@ __all__ = [
     "build_select_unique_id_for_entry",
     "build_switch_unique_id",
     "build_switch_unique_id_for_entry",
+    "circuit_device_name",
     "circuit_has_a_breaker_switch",
     "circuit_has_a_priority_select",
+    "circuit_has_a_relay",
     "construct_binary_sensor_unique_id",
     "construct_circuit_identifier_from_tabs",
     "construct_circuit_label",
@@ -111,6 +113,7 @@ __all__ = [
     "has_power_flows",
     "has_pv",
     "has_shed_forecast",
+    "has_solar_source",
     "identity_digest",
     "pv_inverter_capability_tokens",
     "match_circuit_id",
@@ -123,6 +126,24 @@ __all__ = [
 ]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def circuit_has_a_relay(circuit: SpanCircuitSnapshot) -> bool:
+    """Whether the circuit declares a relay at all, controllable or locked.
+
+    The snapshot carries no flag of its own for this; the two it does carry
+    answer it between them. The adapter sets `always_on` only where a `switch`
+    is declared and is not controllable, and reads `is_user_controllable` from
+    `switch/relay-controllable`, defaulting it to whether a `switch` is
+    declared. So both are false where no `switch` node is declared, with one
+    exception the adapter does not rule out: it reads a `relay-controllable`
+    value before it consults the declaration, so a value left retained from a
+    `switch` the device has since stopped declaring still answers.
+
+    Read from the declaration, never from `relay_state`: an `UNKNOWN` relay
+    state is a relay that has not reported, not a relay that is not there.
+    """
+    return circuit.is_user_controllable or circuit.always_on
 
 
 def circuit_has_a_breaker_switch(circuit: SpanCircuitSnapshot) -> bool:
@@ -216,6 +237,31 @@ def construct_circuit_identifier_from_tabs(tabs: list[int], circuit_id: str = ""
 
     Used as a fallback when a circuit has no panel-assigned name.
 
+    **`Circuit {circuit_id}` where there are no tabs, kept on purpose.** No name
+    is built from a wire id where anything else can name the circuit. A meter
+    outside the panel never has tabs, and is named by `outside_meter_label`
+    wherever it is named: its device and entities (`circuit_device_name`), an
+    inverter it feeds (`resolve_pv_display_suffix`), a message or attribute
+    naming it (`construct_circuit_label`).
+
+    No captured remote CT has a breaker switch or a priority select: each
+    declares a meter, and on r202645 its connection point, and no `switch` or
+    `load-shed` node, so the controls' gates (`circuit_has_a_breaker_switch`,
+    `circuit_has_a_priority_select`) create neither. Nothing else holds that.
+    A meter outside the panel that declared a `switch` node the user may
+    operate would get a breaker switch, and with a settable `load-shed`
+    priority a priority select as well. Their circuit-numbers identifiers come
+    here directly, so in circuit-numbers mode their entity ids would be
+    composed from `Circuit {circuit_id}`.
+
+    What still reaches this without tabs is a hosted circuit whose spaces are
+    declared and carry no value yet, and a message about a circuit that has
+    left the snapshot, which nothing else names. The first is transient, the
+    spaces arriving with the rest of the tree, and whatever name it takes here
+    is the one entity ids are composed from at creation: any other placeholder
+    would be baked into them just the same, while this one at least names the
+    circuit uniquely.
+
     Args:
         tabs: Every panel position the breaker occupies
         circuit_id: Fallback identifier when tabs are unavailable
@@ -250,15 +296,47 @@ def outside_meter_label(circuit_id: str) -> str:
     return OUTSIDE_METER_LABEL_FORMAT.format(match.group(1) if match else circuit_id)
 
 
-def construct_circuit_label(circuit: SpanCircuitSnapshot | None, circuit_id: str) -> str:
-    """Name a circuit the way its owner knows it, for a message addressed to them.
+def circuit_device_name(circuit: SpanCircuitSnapshot, circuit_id: str) -> str:
+    """Name a circuit's own device, which Home Assistant composes each of its entities' names from.
 
-    The panel's own name where there is one, and the tab identifier otherwise --
-    which is what the entity itself was named from, so an error names the thing
-    the user is looking at rather than a wire UUID. `None` is accepted because a
-    circuit can drop out of a snapshot between a command and its failure, and an
-    error message is the worst possible place to raise a second error.
+    One helper for everything that registers a circuit's device, so the device
+    is named the same whichever of them registers it. In order:
+
+    1. a meter outside the panel takes `outside_meter_label`, whatever name it
+       carries, as its entities and topology row do;
+    2. otherwise the panel's name for the circuit;
+    3. otherwise "Solar" for an unnamed solar circuit, as its entities have
+       been named since v1;
+    4. otherwise its breaker positions, such as "Circuit 30 32".
+
+    An unnamed charger circuit takes its positions, not "EV Charger". The
+    sensors of the circuit a charger's device is fed by live on that device, so
+    the circuit's own device holds only the breaker switch and priority select,
+    whose names already use the positions. A second circuit feeding the same
+    charger keeps its sensors on its own device, where an unnamed one's change
+    from "EV Charger" to its positions.
     """
+    if circuit.measures_outside_panel:
+        return outside_meter_label(circuit_id)
+    if circuit.name:
+        return circuit.name
+    if circuit.device_type == "pv":
+        return "Solar"
+    return construct_circuit_identifier_from_tabs(circuit.tabs, circuit_id)
+
+
+def construct_circuit_label(circuit: SpanCircuitSnapshot | None, circuit_id: str) -> str:
+    """Name a circuit by the panel's name for it, for a message addressed to its owner.
+
+    The panel's own name where there is one, and the tab identifier otherwise,
+    so a message names a circuit the user knows rather than a wire UUID. A
+    meter outside the panel has no tabs, and takes `outside_meter_label`, as
+    its own device does. `None` is accepted for a circuit the snapshot does
+    not hold, which `construct_shared_with_attribute` passes for a peer the
+    snapshot lacks.
+    """
+    if circuit is not None and circuit.measures_outside_panel:
+        return outside_meter_label(circuit_id)
     if circuit is not None and circuit.name:
         return circuit.name
     tabs = circuit.tabs if circuit is not None else []
@@ -317,11 +395,9 @@ def shared_relay_groups(circuits: Mapping[str, SpanCircuitSnapshot]) -> dict[str
 def construct_tabs_attribute(circuit: SpanCircuitSnapshot) -> str | None:
     """Construct tabs attribute string from circuit data.
 
-    Names every position the breaker occupies, however many that is. v1.0
-    publishes them literally in ``info/spaces``; the flat schema published one
-    space plus a ``dipole`` flag and its adapter recovers the pair from that. So
-    this sees at most two positions on flat, and on v1.0 exactly what the panel
-    reported.
+    Names every position the breaker occupies, however many that is. The panel
+    publishes them literally in ``info/spaces``, so this sees exactly what the
+    panel reported.
 
     **Accepting more than two is defensive, not a fix for observed hardware.**
     SPAN has stated that its panels "are split-phase and publish only 1- or
@@ -410,29 +486,46 @@ def has_bess(snapshot: SpanPanelSnapshot) -> bool:
 
     Where the panel declares its devices, the declaration decides: a battery
     the tree describes is one, before any of its values arrive, so its sensors
-    exist and read unknown rather than appearing only once it reports. Where
-    it does not (`battery.present` is None, as on the flat schema), only
-    soe_percentage is a reliable signal — the power-flows node publishes
-    battery=0.0 even on panels without a commissioned BESS.
+    exist and read unknown rather than appearing only once it reports. The
+    adapter always says, True or False. A snapshot that does not
+    (`battery.present` is None, which the model allows) is unknown rather than
+    batteryless, so soe_percentage decides there: it is the one reliable
+    signal, because the power-flows node publishes battery=0.0 even on panels
+    without a commissioned BESS.
     """
     if snapshot.battery.present is not None:
         return snapshot.battery.present
     return snapshot.battery.soe_percentage is not None
 
 
+def has_solar_source(snapshot: SpanPanelSnapshot) -> bool:
+    """Whether a device or circuit says where the panel's solar is.
+
+    A published inverter or, where the panel publishes roles, a circuit whose
+    role is solar (`solar_sources`); or a circuit typed `pv`.
+    """
+    return bool(solar_sources(snapshot)) or any(
+        c.device_type == "pv" for c in snapshot.circuits.values()
+    )
+
+
 def has_pv(snapshot: SpanPanelSnapshot) -> bool:
     """Detect whether PV (solar) is commissioned.
 
-    Where the panel says where its solar is (`publishes_solar_roles`), only a
-    solar source is evidence: a published inverter, or a circuit whose role is
-    solar. Its power-flows PV figure alone is not, since a panel with a battery
-    and no solar publishes it as 0.0. Elsewhere the rule is unchanged.
+    A valued `power-flows/pv` is solar whatever it reads, 0.0 included, and so
+    is a solar source (`has_solar_source`). SPAN documents `pv` as unset on a
+    panel with neither a battery nor solar, and every panel known to have solar
+    publishes it. That includes solar DC-coupled into a battery, which can have
+    no inverter device and no circuit with a SOLAR role, as on
+    SpanPanel/span#347, leaving the flow the only place the panel reports it.
+
+    The flow's presence decides, not its value. Of the two battery captures
+    with no inverter and no solar circuit, one leaves `pv` unset and one values
+    it 0.0, and which of them has solar is unknown. A reading cannot settle
+    that: what the flow reads says whether the sun is up, not whether the
+    panel has solar.
     """
-    if snapshot.publishes_solar_roles:
-        return bool(solar_sources(snapshot))
-    return snapshot.power_flow_pv is not None or any(
-        c.device_type == "pv" for c in snapshot.circuits.values()
-    )
+    return snapshot.power_flow_pv is not None or has_solar_source(snapshot)
 
 
 def resolve_pv_display_suffix(
@@ -445,8 +538,11 @@ def resolve_pv_display_suffix(
     Taken from the circuit that feeds the inverter, in the mode the user names
     circuits in: the circuit's panel name in friendly-names mode, its breaker
     positions in circuit-numbers mode, and the positions in either mode when
-    the circuit has no name. The inverter's serial is not a candidate, unlike a
-    charger's: it is usually unpublished, and nothing here reads it.
+    the circuit has no name. A meter outside the panel, such as a remote CT,
+    has no positions, and takes `outside_meter_label` in either mode, the label
+    its own device and entities carry, so no inverter is named by a wire id.
+    The inverter's serial is not a candidate, unlike a charger's: it is usually
+    unpublished, and nothing here reads it.
 
     Returns None for an inverter no circuit feeds. See
     `resolve_pv_display_suffixes`, which keeps several inverters' names apart.
@@ -454,6 +550,8 @@ def resolve_pv_display_suffix(
     circuit = snapshot.circuits.get(pv.feed_circuit_id) if pv.feed_circuit_id else None
     if circuit is None:
         return None
+    if circuit.measures_outside_panel:
+        return outside_meter_label(circuit.circuit_id)
     if not use_circuit_numbers and circuit.name:
         name: str = circuit.name
         return name
@@ -471,6 +569,15 @@ def resolve_pv_display_suffixes(
     circuit-fed inverter falls back to its breaker positions, and whatever is
     still missing or shared then takes an ordinal, assigned in key order.
     Without this, two inverters' devices would carry the same name.
+
+    One narrow collision follows from a remote CT being named by its label in
+    either mode. In circuit-names mode, a hosted circuit the user named
+    exactly as a remote CT's label, such as `Remote CT 3`, shares its suffix
+    with the inverter the remote CT feeds. Both then fall back to the
+    circuit-numbers form: the hosted circuit's to its breaker positions, the
+    remote CT's to its label again, which is its circuit-numbers form too. So
+    the remote CT's inverter keeps `Remote CT 3`, and the hosted circuit's is
+    named by its positions rather than by the name the user gave it.
     """
     inverters = snapshot.pv_inverters
     suffixes = {
@@ -505,17 +612,13 @@ def has_power_flows(snapshot: SpanPanelSnapshot) -> bool:
 def has_mid(snapshot: SpanPanelSnapshot) -> bool:
     """Detect whether a Microgrid Interconnect Device is published.
 
-    Unambiguous, unlike `has_bess`, which has to infer presence from
-    `soe_percentage is not None` because the battery field is always there. The library
-    makes `mid` optional precisely so presence needs no sentinel.
+    The library makes `mid` optional, so presence is the field itself: `None`
+    exactly where the panel declares no MID. The battery field is always on the
+    snapshot instead, which is why `has_bess` reads the battery's `present`
+    declaration.
 
-    Always false on flat firmware, which publishes no MID at all.
-
-    DUAL-SCHEMA: this integration must serve flat and parent/child panels side by side until
-    every panel has hot-loaded v1.0. Grep this token to find every place that branches on
-    which schema a panel is publishing; when the flat path is finally retired, these are
-    the conditionals that become unconditional and the flat branches that get deleted.
-    Nothing here may *assume* parent/child before then.
+    A panel without a MID is an ordinary panel rather than a degraded one, so
+    every MID reader goes through this first.
     """
     return snapshot.mid is not None
 
@@ -532,11 +635,9 @@ def has_shed_forecast(snapshot: SpanPanelSnapshot) -> bool:
     and the per-sensor gate in `create_shed_forecast_sensors` is what decides
     which entities that firmware can actually support.
 
-    Always false on flat firmware, which publishes no such node at all.
-
-    DUAL-SCHEMA: gated on what the snapshot carries rather than on a schema
-    version, so a panel that hot-loads parent/child mid-life gains the
-    capability, reloads, and the sensors appear.
+    Gated on what the snapshot carries rather than on a firmware version, so a
+    panel that gains the node mid-life reaches `detect_capabilities`, the
+    coordinator reloads, and the sensors appear.
     """
     return any(
         value is not None
@@ -555,8 +656,7 @@ def has_bess_telemetry(snapshot: SpanPanelSnapshot) -> bool:
 
     Presence of the BESS's own `meter` and `status` capability nodes, from
     presence of the fields they fill. A BESS may be commissioned and publish
-    neither: `has_bess` reads `soc/soc`, which is a different node, and every flat
-    panel's BESS has no such properties at all.
+    neither: `has_bess` reads `soc/soc`, which is a different node.
 
     Separate from `has_bess` rather than folded into it, because the two answer
     different questions and the wrong one is silently wrong. `has_bess` decides
@@ -564,8 +664,8 @@ def has_bess_telemetry(snapshot: SpanPanelSnapshot) -> bool:
     created. Merging them would either delete the metadata sensors from a BESS
     with no meter node or invent two permanently-unknown ones on it.
 
-    DUAL-SCHEMA: gated on what the snapshot carries rather than on a schema
-    version, so a BESS that gains these nodes on a firmware upgrade reaches
+    Gated on what the snapshot carries rather than on a firmware version, so a
+    BESS that gains these nodes on a firmware upgrade reaches
     `detect_capabilities`, the coordinator reloads, and the sensors appear.
     """
     return snapshot.battery.power_w is not None or snapshot.battery.communication_state is not None
@@ -587,11 +687,9 @@ def has_pcs(snapshot: SpanPanelSnapshot) -> bool:
     which is the state most panels are in and the state a user most wants to
     see.
 
-    Always false on flat firmware, which publishes no such node at all.
-
-    DUAL-SCHEMA: gated on what the snapshot carries rather than on a schema
-    version, so a panel that gains the node reaches `detect_capabilities`, the
-    coordinator reloads, and the entities appear.
+    Gated on what the snapshot carries rather than on a firmware version, so a
+    panel that gains the node reaches `detect_capabilities`, the coordinator
+    reloads, and the entities appear.
     """
     return snapshot.pcs is not None
 
@@ -629,12 +727,9 @@ def has_der_link_health(snapshot: SpanPanelSnapshot) -> bool:
     does that, because two chargers can be fed by two circuits of which only one
     publishes the record.
 
-    Always false on flat firmware, which publishes this only for the BESS, and
-    reaches `battery.connected` rather than either field here.
-
-    DUAL-SCHEMA: gated on what the snapshot carries rather than on a schema
-    version, so a panel that starts publishing the record reaches
-    `detect_capabilities`, the coordinator reloads, and the sensors appear.
+    Gated on what the snapshot carries rather than on a firmware version, so a
+    panel that starts publishing the record reaches `detect_capabilities`, the
+    coordinator reloads, and the sensors appear.
     """
     # `snapshot.pv` is the lone inverter or the inverters together, so a record
     # on it is a record on some inverter here; reading the aggregate as well would

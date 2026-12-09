@@ -8,13 +8,10 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryNotReady,
-    HomeAssistantError,
-)
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 from span_panel_api import (
     AdoptedDevice,
     AdoptedProperty,
@@ -32,6 +29,7 @@ from span_panel_api.exceptions import (
 from span_panel_api.models import FieldMetadata
 from span_panel_api.protocol import SpanPanelClientProtocol
 
+from custom_components.span_panel.const import DOMAIN
 from custom_components.span_panel.coordinator import SpanPanelCoordinator
 from custom_components.span_panel.helpers import (
     adopted_capability_tokens,
@@ -56,16 +54,18 @@ def _create_coordinator(
     options: dict | None = None,
 ) -> SpanPanelCoordinator:
     """Create a coordinator with mocked dependencies."""
-    return SpanPanelCoordinator(
-        hass,
-        cast(SpanMqttClient, client or MagicMock()),
-        MockConfigEntry(
-            domain="span_panel",
-            options=options or {},
-            entry_id="entry-123",
-            title="SPAN Panel",
-        ),
+    entry = MockConfigEntry(
+        domain="span_panel",
+        options=options or {},
+        entry_id="entry-123",
+        title="SPAN Panel",
     )
+    # Known to Home Assistant, as the entry of a coordinator in service is: the
+    # coordinator's rebuild is asked for by entry id, and a request for an entry
+    # Home Assistant does not know does nothing.
+    if hass.config_entries.async_get_entry(entry.entry_id) is None:
+        entry.add_to_hass(hass)
+    return SpanPanelCoordinator(hass, cast(SpanMqttClient, client or MagicMock()), entry)
 
 
 async def test_capability_change_requests_reload(hass: HomeAssistant) -> None:
@@ -145,18 +145,15 @@ async def test_run_post_update_tasks_validates_once_and_schedules_reload(
             coordinator, "_run_schema_validation", side_effect=_succeed
         ) as mock_validate,
         patch.object(coordinator, "_fire_dip_notification", AsyncMock()) as mock_notify,
-        patch.object(coordinator, "_async_reload_task", AsyncMock()) as mock_reload,
-        patch.object(hass, "async_create_task") as mock_create_task,
+        patch.object(hass.config_entries, "async_reload", AsyncMock()) as mock_reload,
     ):
         await coordinator._run_post_update_tasks(snapshot)
         await coordinator._run_post_update_tasks(snapshot)
+        await hass.async_block_till_done()
 
     assert mock_validate.call_count == 1
     assert mock_notify.await_count == 2
-    assert mock_create_task.call_count == 1
-    reload_coro = mock_create_task.call_args.args[0]
-    reload_coro.close()
-    mock_reload.assert_called_once()
+    mock_reload.assert_awaited_once_with("entry-123")
     assert coordinator._reload_requested is False
 
 
@@ -177,6 +174,62 @@ async def test_async_shutdown_unregisters_streaming_and_closes_client(
     client.stop_streaming.assert_awaited_once()
     client.close.assert_awaited_once()
     assert coordinator._unregister_streaming is None
+
+
+async def test_a_shut_down_coordinator_refreshes_neither_on_schedule_nor_on_request(
+    hass: HomeAssistant,
+) -> None:
+    """Shutdown cancels the base class's refresh schedule and its debouncer.
+
+    A listener schedules the fallback refresh, and an entity's request goes
+    through the debouncer; both are `DataUpdateCoordinator`'s, which its own
+    `async_shutdown` cancels. The override skipped that, so a coordinator whose
+    client was closed went on asking it for snapshots.
+    """
+    client = MagicMock()
+    client.stop_streaming = AsyncMock()
+    client.close = AsyncMock()
+    client.get_snapshot = AsyncMock(return_value=SpanPanelSnapshotFactory.create())
+    coordinator = _create_coordinator(hass, client=client)
+    remove_listener = coordinator.async_add_listener(lambda: None)
+    interval = coordinator.update_interval
+    assert interval is not None
+
+    await coordinator.async_shutdown()
+    async_fire_time_changed(hass, dt_util.utcnow() + interval * 2)
+    await coordinator.async_request_refresh()
+    await hass.async_block_till_done()
+
+    client.get_snapshot.assert_not_awaited()
+    remove_listener()
+
+
+async def test_shutdown_does_its_work_once_however_often_it_is_asked(
+    hass: HomeAssistant,
+) -> None:
+    """The entry's unload and Home Assistant's on-unload callbacks both ask, and one does the work.
+
+    Home Assistant registers the coordinator's shutdown with the entry's
+    on-unload callbacks as the coordinator is built, and the unload, or a
+    failed setup's teardown, calls it before those run. The current monitor is
+    stopped with it.
+    """
+    client = MagicMock()
+    client.stop_streaming = AsyncMock()
+    client.close = AsyncMock()
+    unregister = MagicMock()
+    coordinator = _create_coordinator(hass, client=client)
+    coordinator._unregister_streaming = unregister
+    monitor = MagicMock()
+    coordinator.current_monitor = monitor
+
+    await coordinator.async_shutdown()
+    await coordinator.async_shutdown()
+
+    unregister.assert_called_once_with()
+    client.stop_streaming.assert_awaited_once_with()
+    client.close.assert_awaited_once_with()
+    monitor.async_stop.assert_called_once_with()
 
 
 async def test_report_dip_and_fire_notification_clears_events(
@@ -229,6 +282,51 @@ async def test_async_setup_streaming_registers_callback_and_starts_client(
     assert coordinator._unregister_streaming is not None
     client.register_connection_callback.assert_called_once_with(coordinator._on_connection_change)
     assert coordinator._unregister_connection is not None
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "shown_as"),
+    [("1.0", "2.0", "2.0"), ("1.0", None, "absent")],
+    ids=["to-a-later-generation", "to-no-published-version"],
+)
+async def test_a_schema_generation_change_reloads_the_entry_and_says_so_in_the_log(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    previous: str,
+    current: str | None,
+    shown_as: str,
+) -> None:
+    """The reload is the response, because devices and entities are built at setup.
+
+    The library rebuilds its parser on its own, so values resolve again, but only
+    a reload rebuilds the device set from the new tree. The warning names both
+    data-model versions, whatever generation the panel moves to, and nothing is
+    raised beside it: the reload is the whole of what changes for the user.
+    """
+    coordinator = _create_coordinator(hass)
+    caplog.set_level(logging.WARNING, logger="custom_components.span_panel.coordinator")
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        coordinator._on_schema_generation_change(previous, current)
+        # Called from the client's own callback fan-out, which the reload tears
+        # down: nothing starts until the callback has returned.
+        reload.assert_not_awaited()
+        await hass.async_block_till_done()
+
+    reload.assert_awaited_once_with("entry-123")
+    (warning,) = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "custom_components.span_panel.coordinator"
+        and record.levelno == logging.WARNING
+    ]
+    assert f"{previous} -> {shown_as}" in warning
+    assert "flat" not in warning
+    assert not [
+        notification_id
+        for notification_id in hass.data.get("persistent_notification", {})
+        if DOMAIN in notification_id
+    ]
 
 
 async def test_on_snapshot_push_updates_state_and_runs_post_tasks(
@@ -295,11 +393,7 @@ async def test_run_schema_validation_preserves_prior_findings(
 async def test_run_schema_validation_reads_metadata_through_the_protocol(
     hass: HomeAssistant,
 ) -> None:
-    """The unit cross-check must key sensor definitions by field path.
-
-    Not `circuit.instant_power_w`/"kW": that pair is in
-    `KNOWN_BAD_SCHEMA_UNITS`, so it would prove the exception, not the wiring.
-    """
+    """The unit cross-check must key sensor definitions by field path."""
     client = MagicMock(spec=SpanPanelClientProtocol)
     client.field_metadata = {"panel.l1_voltage": FieldMetadata("kV", "float")}
     coordinator = _create_coordinator(hass, client=client)
@@ -382,42 +476,6 @@ async def test_async_update_data_logs_unavailable_and_recovery_once(
     assert caplog.text.count("SPAN Panel is unavailable: panel offline") == 1
     assert "SPAN Panel is unavailable: still offline" not in caplog.text
     assert caplog.text.count("SPAN Panel is back online") == 1
-
-
-async def test_async_reload_task_handles_expected_errors(
-    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Reload task should log and suppress reload-related errors."""
-    coordinator = _create_coordinator(hass)
-
-    caplog.set_level(logging.WARNING)
-
-    with (
-        patch.object(hass, "async_block_till_done", AsyncMock()),
-        patch.object(
-            hass.config_entries,
-            "async_reload",
-            AsyncMock(side_effect=ConfigEntryNotReady("not ready")),
-        ),
-    ):
-        await coordinator._async_reload_task()
-
-    assert "Config entry not ready during reload: not ready" in caplog.text
-
-    caplog.clear()
-    caplog.set_level(logging.ERROR)
-
-    with (
-        patch.object(hass, "async_block_till_done", AsyncMock()),
-        patch.object(
-            hass.config_entries,
-            "async_reload",
-            AsyncMock(side_effect=HomeAssistantError("reload failed")),
-        ),
-    ):
-        await coordinator._async_reload_task()
-
-    assert "Home Assistant error during reload: reload failed" in caplog.text
 
 
 async def test_connection_callback_registered_and_unregistered_on_lifecycle(
@@ -616,6 +674,7 @@ async def test_sync_schema_repairs_is_a_no_op_while_findings_are_unknown(
         hass,
         "span_panel",
         "unresolved_entry-unknown_circuit.instant_power_w",
+        config_entry_id=entry.entry_id,
         is_fixable=False,
         is_persistent=False,
         severity=ir.IssueSeverity.WARNING,

@@ -23,6 +23,7 @@ from custom_components.span_panel.id_builder import build_evse_unique_id
 from custom_components.span_panel.lock import SpanEvseLock, async_setup_entry
 
 from .factories import SpanEvseSnapshotFactory, SpanPanelSnapshotFactory
+from .helpers import add_through_platform
 from .test_evse_charge_limit import _coordinator
 
 SERIAL: Final = "sp3-lock-001"
@@ -54,7 +55,7 @@ def _snapshot(lock_state: str = "LOCKED") -> SpanPanelSnapshot:
 async def _created(
     hass: HomeAssistant, snapshot: SpanPanelSnapshot, client: object | None = None
 ) -> list[SpanEvseLock]:
-    coordinator = _coordinator(snapshot, client)
+    coordinator = _coordinator(hass, snapshot, client)
     async_add_entities = MagicMock()
 
     await async_setup_entry(hass, coordinator.config_entry, async_add_entities)
@@ -78,7 +79,7 @@ async def test_only_a_settable_lock_becomes_a_lock_entity(hass: HomeAssistant) -
 
 async def test_no_lock_entity_while_controls_are_disabled(hass: HomeAssistant) -> None:
     snapshot = _snapshot()
-    coordinator = _coordinator(snapshot)
+    coordinator = _coordinator(hass, snapshot)
     coordinator.config_entry.runtime_data = replace(
         coordinator.config_entry.runtime_data,
         control_policy=replace(ControlPolicy.default(), mode=ControlMode.DISABLED),
@@ -113,7 +114,7 @@ async def test_a_command_goes_through_the_librarys_lock_control(
         )
     )
     (lock,) = await _created(hass, _snapshot(), client)
-    lock.hass = hass
+    await add_through_platform(hass, lock.coordinator.config_entry, "lock", lock)
 
     await getattr(lock, method)()
 

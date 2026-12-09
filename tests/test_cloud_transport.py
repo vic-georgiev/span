@@ -22,9 +22,8 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.span_panel import _async_restore_cloud_unique_ids
 from custom_components.span_panel.cloud import hub as hub_module
 from custom_components.span_panel.cloud.clock import house_clock
 from custom_components.span_panel.cloud.snapshot import (
@@ -1454,15 +1453,3 @@ async def test_a_cloud_panels_diagnostics_download_without_its_sign_in(hass: Hom
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
 
-
-async def test_a_prefixed_cloud_entry_gets_its_serial_back(hass: HomeAssistant) -> None:
-    entry = _entry(SERIAL_40, "MAIN 40")
-    entry.add_to_hass(hass)
-    hass.config_entries.async_update_entry(entry, unique_id=f"cloud:{SERIAL_40}")
-    untouched = _entry(SERIAL_16, "MAIN 16")
-    untouched.add_to_hass(hass)
-
-    _async_restore_cloud_unique_ids(hass)
-
-    assert entry.unique_id == SERIAL_40
-    assert untouched.unique_id == SERIAL_16

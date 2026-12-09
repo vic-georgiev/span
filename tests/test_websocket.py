@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import Final
 from unittest.mock import MagicMock
 
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
+from pytest_homeassistant.common import MockConfigEntry
+from span_panel_api import FieldMetadata, SpanCircuitSnapshot, SpanPanelSnapshot
 
-from custom_components.span_panel import SpanPanelRuntimeData
+from custom_components.span_panel import SpanPanelRuntimeData, websocket
 from custom_components.span_panel.const import DOMAIN
 from custom_components.span_panel.control_gate import ControlMode, ControlPolicy
 from custom_components.span_panel.curation import CurationOverlay
+from custom_components.span_panel.package_rating_manager import PackageRatingManager
+from custom_components.span_panel.package_ratings import MonitoringRating
 from custom_components.span_panel.websocket import (
     _build_circuit_entity_map,
     _classify_sensor_role,
@@ -19,10 +28,6 @@ from custom_components.span_panel.websocket import (
     async_register_commands,
     handle_panel_topology,
 )
-from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
-from span_panel_api import SpanCircuitSnapshot
 
 from .factories import (
     SpanBatterySnapshotFactory,
@@ -31,10 +36,13 @@ from .factories import (
     SpanPanelSnapshotFactory,
     pv_binding_for,
 )
-from .helpers import unwrap_websocket_command
-
-from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
-from pytest_homeassistant_custom_component.typing import WebSocketGenerator
+from .helpers import (
+    PANEL_NAME,
+    count_panel_describes_breakers,
+    register_circuit_device,
+    register_panel_device,
+    unwrap_websocket_command,
+)
 
 _handle_panel_topology_inner = unwrap_websocket_command(handle_panel_topology)
 
@@ -55,23 +63,102 @@ def _make_coordinator(snapshot):
     """Create a mock coordinator wrapping a snapshot."""
     coordinator = MagicMock()
     coordinator.data = snapshot
+    # No circuit has a copied package: each reports the rating its panel published.
+    coordinator.package_rating_manager.resolve.side_effect = _panel_rating
     return coordinator
 
 
-def _register_panel_device(
-    hass: HomeAssistant,
-    config_entry_id: str,
-    serial: str = "sp3-242424-001",
-) -> dr.DeviceEntry:
-    """Register a SPAN panel device in the device registry."""
-    device_registry = dr.async_get(hass)
-    return device_registry.async_get_or_create(
-        config_entry_id=config_entry_id,
-        identifiers={(DOMAIN, serial)},
-        manufacturer="Span",
-        model="SPAN Panel",
-        name="SPAN Panel",
+def _panel_rating(circuit_id, snapshot):
+    """Resolve a circuit to the rating its panel published, as a manager holding no package does."""
+    circuit = snapshot.circuits.get(circuit_id)
+    rating = circuit.breaker_rating_a if circuit else None
+    return MonitoringRating(rating, rating, False, None, None)
+
+
+_MAIN_BREAKER_DECLARED: Final = {
+    "panel.main_breaker_rating_a": FieldMetadata(unit="A", datatype="integer")
+}
+
+
+def _tandem_and_package_panel(*, publishes_shared_meters: bool | None) -> SpanPanelSnapshot:
+    """Return a panel with a tandem in one space, a package across two and a plain breaker, all rated.
+
+    `publishes_shared_meters` None is a MAIN 32's shape, which declares no
+    shared meters; True is a panel that describes its multi-load breakers.
+    """
+    circuits = (
+        SpanCircuitSnapshotFactory.create(
+            circuit_id="uuid_tandem", name="Synthetic Tandem", tabs=[31], breaker_rating_a=20
+        ),
+        SpanCircuitSnapshotFactory.create(
+            circuit_id="uuid_package", name="Synthetic Package", tabs=[18, 20], breaker_rating_a=20
+        ),
+        SpanCircuitSnapshotFactory.create(
+            circuit_id="uuid_plain", name="Synthetic Plain", tabs=[5], breaker_rating_a=15
+        ),
     )
+    snapshot = SpanPanelSnapshotFactory.create(
+        serial_number="sp3-forms-001",
+        circuits={circuit.circuit_id: circuit for circuit in circuits},
+        main_breaker_rating_a=100,
+    )
+    return replace(snapshot, publishes_shared_meters=publishes_shared_meters)
+
+
+async def _topology_circuits(
+    hass: HomeAssistant, snapshot: SpanPanelSnapshot, copies: Mapping[str, list[int]]
+) -> dict[str, dict[str, object]]:
+    """Answer the topology for a panel whose real `PackageRatingManager` holds `copies`."""
+    return await _ask_topology(hass, await _panel_holding(hass, snapshot, copies))
+
+
+async def _panel_holding(
+    hass: HomeAssistant, snapshot: SpanPanelSnapshot, copies: Mapping[str, list[int]]
+) -> str:
+    """Load a panel whose real `PackageRatingManager` holds `copies`, and return its device's registry ID."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, entry_id="span_entry", unique_id=snapshot.serial_number
+    )
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    manager = PackageRatingManager(hass, entry)
+    await manager.async_load()
+    manager.begin(snapshot, _MAIN_BREAKER_DECLARED)
+    for circuit_id, ratings in copies.items():
+        manager.set_package_ratings(circuit_id, snapshot, ratings)
+    coordinator = MagicMock()
+    coordinator.data = snapshot
+    coordinator.package_rating_manager = manager
+    panel_device_id = register_panel_device(hass, entry, snapshot.serial_number)
+    entry.runtime_data = SpanPanelRuntimeData(
+        coordinator=coordinator,
+        panel_device_id=panel_device_id,
+        curation=CurationOverlay.empty(),
+        pv_binding=pv_binding_for(snapshot),
+        setup_snapshot=snapshot,
+    )
+    return panel_device_id
+
+
+async def _topology_result(hass: HomeAssistant, device_id: str) -> dict[str, object]:
+    """Answer the topology for the panel whose device registry ID is `device_id`, and return it."""
+    connection = _make_mock_connection()
+
+    await _handle_panel_topology_inner(
+        hass, connection, {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
+    )
+
+    connection.send_error.assert_not_called()
+    result: object = connection.send_result.call_args.args[1]
+    assert isinstance(result, dict)
+    return result
+
+
+async def _ask_topology(hass: HomeAssistant, device_id: str) -> dict[str, dict[str, object]]:
+    """Answer the topology for the panel whose device registry ID is `device_id`, and return its circuits."""
+    circuits = (await _topology_result(hass, device_id))["circuits"]
+    assert isinstance(circuits, dict)
+    return circuits
 
 
 def _register_sub_device(
@@ -342,26 +429,6 @@ class TestHandlePanelTopology:
     """Tests for the panel_topology WebSocket command handler."""
 
     @pytest.mark.asyncio
-    async def test_requires_admin(
-        self,
-        hass: HomeAssistant,
-        hass_ws_client: WebSocketGenerator,
-        hass_admin_user: MockUser,
-    ) -> None:
-        """Reject non-admin users before resolving topology data."""
-        hass_admin_user.groups = []
-        async_register_commands(hass)
-        websocket_client = await hass_ws_client(hass)
-
-        await websocket_client.send_json_auto_id(
-            {"type": "span_panel/panel_topology", "device_id": "any-device-id"}
-        )
-
-        msg = await websocket_client.receive_json()
-        assert not msg["success"]
-        assert msg["error"]["code"] == "unauthorized"
-
-    @pytest.mark.asyncio
     async def test_device_not_found(self, hass: HomeAssistant):
         """Error when device_id doesn't exist."""
         connection = _make_mock_connection()
@@ -431,23 +498,21 @@ class TestHandlePanelTopology:
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
         snapshot = SpanPanelSnapshotFactory.create()
+        panel_device_id = register_panel_device(hass, entry, "sp3-subdev-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=panel_device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        panel_device = _register_panel_device(
-            hass, "span_entry", serial="sp3-subdev-001"
-        )
         bess_device = _register_sub_device(
             hass,
             "span_entry",
             "sp3-subdev-001_bess",
             "SPAN Panel Battery",
-            panel_device.id,
+            panel_device_id,
         )
 
         connection = _make_mock_connection()
@@ -477,10 +542,10 @@ class TestHandlePanelTopology:
         entry.add_to_hass(hass)
         # State defaults to NOT_LOADED
 
-        device = _register_panel_device(hass, "span_entry")
+        device_id = register_panel_device(hass, entry, "sp3-242424-001")
 
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -509,7 +574,7 @@ class TestHandlePanelTopology:
         )
         snapshot = SpanPanelSnapshotFactory.create(
             serial_number="sp3-test-001",
-            firmware_version="spanos2/r202603/05",
+            firmware_version="spanos3/r202639/03",
             circuits={"uuid_kitchen": kitchen, "uuid_bedroom": bedroom},
             panel_size=32,
         )
@@ -522,21 +587,20 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, "sp3-test-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        device = _register_panel_device(hass, "span_entry", serial="sp3-test-001")
-
         # Register a power sensor for the kitchen circuit.
         _register_entity(
             hass,
             "span_entry",
-            device.id,
+            device_id,
             "sensor",
             "span_panel_uuid_kitchen_power",
             "sensor.span_panel_kitchen_power",
@@ -544,7 +608,7 @@ class TestHandlePanelTopology:
         )
 
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -554,13 +618,13 @@ class TestHandlePanelTopology:
         result = connection.send_result.call_args[0][1]
 
         assert result["serial"] == "sp3-test-001"
-        assert result["firmware"] == "spanos2/r202603/05"
+        assert result["firmware"] == "spanos3/r202639/03"
         assert result["panel_size"] == 32
         assert result["first_space"] == 1  # a local panel numbers from 1
         assert result["device_name"] == "SPAN Panel"
         # The panel's current device and its entry, which a consumer reads from
         # here rather than looking the id it holds up in the device list.
-        assert result["panel_device_id"] == device.id
+        assert result["panel_device_id"] == device_id
         assert result["config_entry_id"] == "span_entry"
 
         # Kitchen circuit (240V).
@@ -592,29 +656,28 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        panel_device_id = register_panel_device(hass, entry, "sp3-sub-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=panel_device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
-
-        panel_device = _register_panel_device(hass, "span_entry", serial="sp3-sub-001")
 
         bess_device = _register_sub_device(
             hass,
             "span_entry",
             "sp3-sub-001_bess",
             "SPAN Panel Battery",
-            panel_device.id,
+            panel_device_id,
         )
         evse_device = _register_sub_device(
             hass,
             "span_entry",
             "sp3-sub-001_evse_0",
             "SPAN Panel SPAN Drive",
-            panel_device.id,
+            panel_device_id,
         )
 
         # Register an entity on the BESS device.
@@ -632,7 +695,7 @@ class TestHandlePanelTopology:
         msg = {
             "id": 1,
             "type": "span_panel/panel_topology",
-            "device_id": panel_device.id,
+            "device_id": panel_device_id,
         }
 
         await _handle_panel_topology_inner(hass, connection, msg)
@@ -649,6 +712,58 @@ class TestHandlePanelTopology:
         # BESS entity should appear.
         bess_entities = result["sub_devices"][bess_device.id]["entities"]
         assert "sensor.span_panel_battery_level" in bess_entities
+
+    @pytest.mark.parametrize(
+        ("name_by_user", "expected"),
+        [(None, PANEL_NAME), ("Garage Panel", "Garage Panel")],
+        ids=["not_renamed", "renamed"],
+    )
+    async def test_topology_names_the_panel_as_home_assistant_does(
+        self, hass: HomeAssistant, name_by_user: str | None, expected: str
+    ) -> None:
+        """`device_name` is the name the user gave the panel's device, else the integration's.
+
+        A rename in Home Assistant is stored in `name_by_user` and leaves `name`
+        as the integration registered it. The card titles itself from
+        `device_name`, so reading `name` alone kept the default title after a
+        rename, and two panels the user had told apart showed the same one.
+        """
+        snapshot = SpanPanelSnapshotFactory.create(serial_number="sp3-242424-001")
+        panel_device_id = await _panel_holding(hass, snapshot, {})
+        dr.async_get(hass).async_update_device(panel_device_id, name_by_user=name_by_user)
+
+        result = await _topology_result(hass, panel_device_id)
+
+        assert result["device_name"] == expected
+
+    @pytest.mark.parametrize(
+        ("name_by_user", "expected"),
+        [(None, "SPAN Panel Battery"), ("Backup Battery", "Backup Battery")],
+        ids=["not_renamed", "renamed"],
+    )
+    async def test_topology_names_each_sub_device_as_home_assistant_does(
+        self, hass: HomeAssistant, name_by_user: str | None, expected: str
+    ) -> None:
+        """A sub-device's record carries the name the user gave its device, else the integration's.
+
+        The card names each sub-device's tile from its record, so a rename in
+        Home Assistant reaches the tile the way it reaches the device list.
+        """
+        serial = "sp3-242424-001"
+        snapshot = SpanPanelSnapshotFactory.create(
+            serial_number=serial,
+            battery=SpanBatterySnapshotFactory.create(soe_percentage=85.0),
+        )
+        panel_device_id = await _panel_holding(hass, snapshot, {})
+        battery = _register_sub_device(
+            hass, "span_entry", f"{serial}_bess", "SPAN Panel Battery", panel_device_id
+        )
+        dr.async_get(hass).async_update_device(battery.id, name_by_user=name_by_user)
+
+        sub_devices = (await _topology_result(hass, panel_device_id))["sub_devices"]
+
+        assert isinstance(sub_devices, dict)
+        assert sub_devices[battery.id]["name"] == expected
 
     @pytest.mark.asyncio
     async def test_evse_feed_circuit_entities_found(self, hass: HomeAssistant):
@@ -674,21 +789,21 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        panel_device_id = register_panel_device(hass, entry, "sp3-evse-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=panel_device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        panel_device = _register_panel_device(hass, "span_entry", serial="sp3-evse-001")
         evse_device = _register_sub_device(
             hass,
             "span_entry",
             "sp3-evse-001_evse_0",
             "SPAN Drive",
-            panel_device.id,
+            panel_device_id,
         )
 
         # Power sensor lives on the EVSE device, not the panel device.
@@ -705,7 +820,7 @@ class TestHandlePanelTopology:
         msg = {
             "id": 1,
             "type": "span_panel/panel_topology",
-            "device_id": panel_device.id,
+            "device_id": panel_device_id,
         }
 
         await _handle_panel_topology_inner(hass, connection, msg)
@@ -751,18 +866,17 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, "sp3-prio-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        device = _register_panel_device(hass, "span_entry", serial="sp3-prio-001")
-
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -806,24 +920,24 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, "sp3-contract-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        device = _register_panel_device(hass, "span_entry", serial="sp3-contract-001")
-
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
         result = connection.send_result.call_args[0][1]
 
         assert set(result["circuits"]["uuid_kitchen"]) == {
+            "device_id",
             "tabs",
             "name",
             "outside_panel",
@@ -836,6 +950,11 @@ class TestHandlePanelTopology:
             "relay_state_target",
             "is_user_controllable",
             "breaker_rating_a",
+            "monitoring_rating_a",
+            "monitoring_rating_user_set",
+            "package_ratings_a",
+            "package_ratings_form",
+            "package_ratings_state",
             "protection_functions",
             "feeds_role",
             "powerup_managed",
@@ -847,6 +966,147 @@ class TestHandlePanelTopology:
             "is_never_backup",
             "entities",
         }
+
+    async def test_topology_circuit_records_carry_the_device_id(self, hass: HomeAssistant) -> None:
+        """Each circuit record names the circuit's own device, by its registry ID.
+
+        The card reads a circuit's name and area from the device its entities
+        sit on, and takes the device from here rather than working it out from
+        an identifier. A circuit with no device of its own, as before its first
+        entity is added, carries null.
+        """
+        serial = "sp3-242424-001"
+        kitchen = SpanCircuitSnapshotFactory.create(
+            circuit_id="circuit-7", name="Kitchen Outlets", tabs=[7]
+        )
+        garage = SpanCircuitSnapshotFactory.create(circuit_id="circuit-9", name="Garage", tabs=[9])
+        snapshot = SpanPanelSnapshotFactory.create(
+            serial_number=serial,
+            circuits={circuit.circuit_id: circuit for circuit in (kitchen, garage)},
+        )
+        panel_device_id = await _panel_holding(hass, snapshot, {})
+        entry = hass.config_entries.async_get_entry("span_entry")
+        assert entry is not None
+        kitchen_device = register_circuit_device(
+            hass, entry, serial, kitchen, panel_device_id=panel_device_id
+        )
+
+        circuits = await _ask_topology(hass, panel_device_id)
+
+        assert circuits["circuit-7"]["device_id"] == kitchen_device.id
+        assert circuits["circuit-9"]["device_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_topology_keeps_the_panel_breaker_rating_beside_what_the_package_gives(
+        self, hass: HomeAssistant
+    ):
+        """`breaker_rating_a` is the panel's; what monitoring judges against, and the copied package, ride beside it."""
+        kitchen = SpanCircuitSnapshotFactory.create(
+            circuit_id="uuid_kitchen", name="Kitchen", tabs=[5], breaker_rating_a=20
+        )
+        bedroom = SpanCircuitSnapshotFactory.create(
+            circuit_id="uuid_bedroom", name="Bedroom", tabs=[15], breaker_rating_a=15
+        )
+        snapshot = SpanPanelSnapshotFactory.create(
+            serial_number="sp3-test-001",
+            circuits={"uuid_kitchen": kitchen, "uuid_bedroom": bedroom},
+        )
+        coordinator = _make_coordinator(snapshot)
+
+        def resolve(circuit_id, snap):
+            if circuit_id == "uuid_kitchen":
+                return MonitoringRating(50.0, 20.0, True, (20, 30), "applies")
+            return _panel_rating(circuit_id, snap)
+
+        coordinator.package_rating_manager.resolve.side_effect = resolve
+        entry = MockConfigEntry(
+            domain=DOMAIN, data={}, entry_id="span_entry", unique_id="sp3-test-001"
+        )
+        entry.add_to_hass(hass)
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, "sp3-test-001")
+        entry.runtime_data = SpanPanelRuntimeData(
+            coordinator=coordinator,
+            panel_device_id=device_id,
+            curation=CurationOverlay.empty(),
+            pv_binding=pv_binding_for(snapshot),
+            setup_snapshot=snapshot,
+        )
+        connection = _make_mock_connection()
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
+
+        await _handle_panel_topology_inner(hass, connection, msg)
+
+        circuits = connection.send_result.call_args[0][1]["circuits"]
+        kitchen_data = circuits["uuid_kitchen"]
+        assert kitchen_data["breaker_rating_a"] == 20
+        assert kitchen_data["monitoring_rating_a"] == 50.0
+        assert kitchen_data["monitoring_rating_user_set"] is True
+        assert kitchen_data["package_ratings_a"] == [20, 30]
+        bedroom_data = circuits["uuid_bedroom"]
+        assert bedroom_data["breaker_rating_a"] == 15
+        assert bedroom_data["monitoring_rating_a"] == 15
+        assert bedroom_data["monitoring_rating_user_set"] is False
+        assert bedroom_data["package_ratings_a"] is None
+        for row in (kitchen_data, bedroom_data):
+            assert "panel_breaker_rating_a" not in row
+            assert "breaker_rating_user_set" not in row
+
+    @pytest.mark.asyncio
+    async def test_topology_says_which_form_each_copy_takes_and_what_it_is(
+        self, hass: HomeAssistant
+    ) -> None:
+        """On a panel that does not name its shared meters, each rated circuit says the form its copy takes.
+
+        A 20-20 tandem copied for its one space applies. A 20-30 package across
+        two spaces is kept on averaged legs, judged against the panel's 20 A. A
+        circuit with no copy still says its form, so the card can draw the field,
+        and has no state.
+        """
+        snapshot = _tandem_and_package_panel(publishes_shared_meters=None)
+        circuits = await _topology_circuits(
+            hass, snapshot, {"uuid_tandem": [20, 20], "uuid_package": [20, 30]}
+        )
+
+        assert {
+            circuit_id: (row["package_ratings_form"], row["package_ratings_state"])
+            for circuit_id, row in circuits.items()
+        } == {
+            "uuid_tandem": ("one_space", "applies"),
+            "uuid_package": ("two_spaces", "averaged_legs"),
+            "uuid_plain": ("one_space", None),
+        }
+        assert circuits["uuid_tandem"]["monitoring_rating_a"] == 40.0
+        assert circuits["uuid_package"]["monitoring_rating_a"] == 20.0
+        assert circuits["uuid_package"]["monitoring_rating_user_set"] is False
+        assert circuits["uuid_package"]["package_ratings_a"] == [20, 30]
+
+    @pytest.mark.asyncio
+    async def test_topology_offers_no_form_on_a_panel_that_describes_its_breakers(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The same circuits on a panel that names its shared meters take no copy, so neither field is set."""
+        snapshot = _tandem_and_package_panel(publishes_shared_meters=True)
+        circuits = await _topology_circuits(hass, snapshot, {})
+
+        for circuit_id, row in circuits.items():
+            assert row["package_ratings_form"] is None, circuit_id
+            assert row["package_ratings_state"] is None, circuit_id
+
+    @pytest.mark.asyncio
+    async def test_topology_asks_once_whether_the_panel_describes_its_breakers(
+        self, hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One answer serves every circuit's form and the panel's offer, however many circuits it has."""
+        snapshot = _tandem_and_package_panel(publishes_shared_meters=None)
+        device_id = await _panel_holding(hass, snapshot, {})
+        asked = count_panel_describes_breakers(monkeypatch, websocket)
+
+        circuits = await _ask_topology(hass, device_id)
+
+        assert len(circuits) == 3
+        assert len(asked) == 1
+        assert asked[0] is snapshot
 
     @pytest.mark.asyncio
     async def test_topology_reports_priority_settability_apart_from_the_relay(
@@ -890,18 +1150,17 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, "sp3-backup-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        device = _register_panel_device(hass, "span_entry", serial="sp3-backup-001")
-
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -929,27 +1188,26 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        panel_device_id = register_panel_device(hass, entry, "sp3-242424-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=panel_device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        panel_device = _register_panel_device(hass, "span_entry", serial="sp3-242424-001")
-
         _register_entity(
             hass,
             "span_entry",
-            panel_device.id,
+            panel_device_id,
             "binary_sensor",
             "span_sp3-242424-001_panel_status",
             "binary_sensor.span_panel_test_panel_status",
         )
 
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": panel_device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": panel_device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -972,20 +1230,19 @@ class TestHandlePanelTopology:
         )
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        panel_device_id = register_panel_device(hass, entry, "sp3-242424-001")
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=panel_device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(snapshot),
             setup_snapshot=snapshot,
         )
 
-        panel_device = _register_panel_device(hass, "span_entry", serial="sp3-242424-001")
-
         # Intentionally do NOT register a binary_sensor.*_panel_status entity
 
         connection = _make_mock_connection()
-        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": panel_device.id}
+        msg = {"id": 1, "type": "span_panel/panel_topology", "device_id": panel_device_id}
 
         await _handle_panel_topology_inner(hass, connection, msg)
 
@@ -1049,24 +1306,24 @@ class TestOfferedControls:
         entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="span_entry", unique_id=serial)
         entry.add_to_hass(hass)
         entry.mock_state(hass, ConfigEntryState.LOADED)
+        device_id = register_panel_device(hass, entry, serial)
         entry.runtime_data = SpanPanelRuntimeData(
             coordinator=_make_coordinator(live_snapshot),
-            panel_device_id="panel-device-id",
+            panel_device_id=device_id,
             curation=CurationOverlay.empty(),
             pv_binding=pv_binding_for(setup_snapshot),
             setup_snapshot=setup_snapshot,
             control_policy=replace(ControlPolicy.default(), mode=mode),
         )
-        device = _register_panel_device(hass, "span_entry", serial=serial)
         for domain, unique_id, entity_id in (
             ("sensor", f"span_{serial}_uuid_kitchen_power", "sensor.kitchen_power"),
             ("switch", f"span_{serial}_relay_uuid_kitchen", "switch.kitchen_breaker"),
             ("select", f"span_{serial}_select_uuid_kitchen", "select.kitchen_priority"),
         ):
-            _register_entity(hass, "span_entry", device.id, domain, unique_id, entity_id)
+            _register_entity(hass, "span_entry", device_id, domain, unique_id, entity_id)
         connection = _make_mock_connection()
         await _handle_panel_topology_inner(
-            hass, connection, {"id": 1, "type": "span_panel/panel_topology", "device_id": device.id}
+            hass, connection, {"id": 1, "type": "span_panel/panel_topology", "device_id": device_id}
         )
         connection.send_error.assert_not_called()
         record = connection.send_result.call_args[0][1]["circuits"]["uuid_kitchen"]

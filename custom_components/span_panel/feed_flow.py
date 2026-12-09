@@ -16,8 +16,8 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+import probatio as vol
 from span_panel_api import SpanPanelSnapshot
-import voluptuous as vol
 
 from .house import (
     CONF_FEED,

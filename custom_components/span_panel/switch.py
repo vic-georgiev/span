@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import logging
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import STATE_OFF
@@ -14,7 +14,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
-from span_panel_api import SpanCircuitSnapshot, SpanPanelSnapshot
+from span_panel_api import SpanPanelSnapshot
 
 from .adoption import AdoptedSwitch, create_adopted_switches
 from .const import (
@@ -32,21 +32,17 @@ from .coordinator import SpanPanelCoordinator
 from .entity import SpanPanelEntity
 from .helpers import (
     build_switch_unique_id_for_entry,
+    circuit_device_name,
     circuit_has_a_breaker_switch,
     construct_circuit_identifier_from_tabs,
-    construct_circuit_label,
     construct_shared_with_attributes,
     construct_tabs_attribute,
     construct_voltage_attribute,
     remove_withdrawn_controls,
 )
 from .load_settings import SpanAlwaysOnSwitch, always_on_switches, offers_load_settings
-from .naming import (
-    circuit_object_id_base,
-    release_registry_name_written_by_older_release,
-)
+from .naming import release_registry_name_written_by_older_release
 from .runtime import SpanPanelConfigEntry
-from .util import snapshot_to_device_info
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -55,15 +51,8 @@ PARALLEL_UPDATES = 1
 # Sentinel value to distinguish "never synced" from "circuit name is None"
 _NAME_UNSET: object = object()
 
-# Device types that use "Solar" as the fallback identifier when unnamed.
-_SOLAR_DEVICE_TYPES: frozenset[str] = frozenset({"pv"})
-
-
-def _unnamed_switch_fallback(circuit: SpanCircuitSnapshot, circuit_id: str) -> str:
-    """Return a descriptive identifier for an unnamed circuit switch."""
-    if getattr(circuit, "device_type", "circuit") in _SOLAR_DEVICE_TYPES:
-        return "Solar"
-    return construct_circuit_identifier_from_tabs(circuit.tabs, circuit_id)
+BREAKER_LABEL: Final = "Breaker"
+"""A breaker switch's name: its label alone, since its circuit's device says which breaker."""
 
 
 class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
@@ -71,8 +60,8 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
 
     # Read in entity code rather than through a description: this platform
     # has no entity description at all. `relay_state` is the switch's own
-    # state (~258); `name` and `tabs` build its display name and its id base
-    # (~106-122).
+    # state (`_update_is_on`); `name` and `tabs` name its circuit's device and
+    # build its id base (`__init__`).
     _residual_field_paths: ClassVar[tuple[str, ...]] = (
         "circuit.relay_state",
         "circuit.name",
@@ -82,17 +71,20 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
     def __init__(
         self,
         coordinator: SpanPanelCoordinator,
+        snapshot: SpanPanelSnapshot,
         circuit_id: str,
         device_name: str,
     ) -> None:
         """Initialize the values.
 
-        The circuit's name is not passed in: both the display name and the id
-        base are read from the circuit in the current snapshot, so a circuit
-        renamed on the panel reaches both on the next reload.
+        `snapshot` is the one this setup decided from (`setup_snapshot`), as it
+        is for every circuit entity, and the one the listener that keeps circuit
+        id bases current works a base out from. Its device's name, its id base
+        and the name a rename is watched against are read from the circuit
+        there, so a circuit renamed on the panel since reaches all three on the
+        reload its first update asks for. Its state is read from the
+        coordinator's current data, as every update delivers it.
         """
-        snapshot: SpanPanelSnapshot = coordinator.data
-
         circuit = snapshot.circuits.get(circuit_id)
         if not circuit:
             raise ValueError(f"Circuit {circuit_id} not found")
@@ -101,7 +93,12 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
         self._device_name = device_name
         self._attr_unique_id = self._construct_switch_unique_id(coordinator, snapshot, circuit_id)
 
-        self._attr_device_info = self._build_device_info(coordinator, snapshot)
+        # On the circuit's own device, which carries the circuit's name. A
+        # charger's feed circuit's switch is no exception: its sensors are on
+        # the charger's device, but the switch was never there.
+        self._attr_device_info = self._build_circuit_device_info(
+            coordinator, snapshot, circuit, circuit_id
+        )
 
         # Check if entity already exists in registry
         entity_registry = er.async_get(coordinator.hass)
@@ -109,28 +106,54 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
             "switch", DOMAIN, self._attr_unique_id
         )
 
-        use_circuit_numbers = coordinator.config_entry.options.get(USE_CIRCUIT_NUMBERS, False)
-        circuit_name = circuit.name or _unnamed_switch_fallback(circuit, circuit_id)
-
-        # One name path, in both naming modes: the panel's name, carried as
-        # `original_name`. That field ranks below the object-id base below, so
-        # what is displayed can no longer decide what "Recreate entity IDs"
-        # proposes.
-        self._attr_name = f"{circuit_name} Breaker"
+        # One name path, in both naming modes: the label, carried as
+        # `original_name`. The device says which circuit, and that field ranks
+        # below the object-id base below, so what is displayed can no longer
+        # decide what "Recreate entity IDs" proposes.
+        self._attr_name = BREAKER_LABEL
 
         # The id itself is Home Assistant's to compose. This entity supplies only
-        # its base -- the naming-flag half plus "breaker" -- and leaves
-        # `entity_id` unset so Core assembles the rest from the user's
+        # its base -- the suffix "breaker", read back from the id it has -- and
+        # leaves `entity_id` unset so Core assembles the rest from the user's
         # `entity_id_parts`. The suffix is named outright rather than mapped:
         # `get_user_friendly_suffix` has no entry for a switch at all.
-        identifier = (
+        #
+        # The identifier is the name the id was built from before the circuit
+        # had a device: its tabs in circuit-numbers mode, otherwise the name
+        # its device has, the unnamed circuit's fallback included. That is
+        # one rule, and `circuit_device_name` owns it.
+        use_circuit_numbers = coordinator.config_entry.options.get(USE_CIRCUIT_NUMBERS, False)
+        id_identifier = (
             construct_circuit_identifier_from_tabs(circuit.tabs, circuit_id)
             if use_circuit_numbers
-            else circuit_name
+            else circuit_device_name(circuit, circuit_id)
         )
-        self._span_object_id_base = circuit_object_id_base(
-            identifier, "breaker", existing_entity_id
+        self._span_id_base_source = self._circuit_id_base_source(
+            coordinator,
+            snapshot,
+            circuit,
+            circuit_id,
+            domain="switch",
+            unique_id=self._attr_unique_id,
+            id_identifier=id_identifier,
+            suffix="breaker",
         )
+
+        # The one exception is a switch being created in circuit-numbers mode,
+        # which is given its circuit number as its id, once. Core keeps the
+        # preset only until the entity is next added, and composes from the
+        # base above from then on.
+        creation_entity_id = self._circuit_number_entity_id(
+            coordinator,
+            snapshot,
+            circuit_id,
+            domain="switch",
+            unique_id=self._attr_unique_id,
+            id_identifier=id_identifier,
+            suffix="breaker",
+        )
+        if creation_entity_id is not None:
+            self.entity_id = creation_entity_id
 
         # Circuit-numbers mode used to deliver the panel's name by writing the
         # registry's `name`. That field is the user's override, and Home Assistant
@@ -141,7 +164,7 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
         # any other name is the user's.
         if existing_entity_id:
             release_registry_name_written_by_older_release(
-                entity_registry, existing_entity_id, circuit.name, ("Breaker",)
+                entity_registry, existing_entity_id, circuit.name, (BREAKER_LABEL,)
             )
 
         super().__init__(coordinator)
@@ -159,17 +182,13 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
                 circuit.name,
             )
 
-    async def async_will_remove_from_hass(self) -> None:
-        """Clean up when entity is removed."""
-        await super().async_will_remove_from_hass()
-
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator.
 
-        The circuit's name is watched here: the entity carries it as
-        `original_name`, which can only be refreshed by being rebuilt, so a
-        rename earns a reload. Whether the panel still lets this circuit be
-        operated -- the answer that decided this entity exists -- is watched by
+        The circuit's name is watched here: it lives on the circuit's device,
+        which only adding the entity again renames, so a rename earns a reload.
+        Whether the panel still lets this circuit be operated -- the answer that
+        decided this entity exists -- is watched by
         `SpanPanelCoordinator._check_settability_change` instead, because the
         opposite edge happens on circuits that have no entity here to see it.
         """
@@ -178,21 +197,13 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
         if circuit:
             current_circuit_name = circuit.name
 
-            # One path for both modes: the name is carried by `original_name`,
-            # which is written when the entity is added, so a reload is what
-            # refreshes it. A name in the registry is one the user set.
-            user_has_override = False
-            if self.entity_id:
-                entity_registry = er.async_get(self.hass)
-                entity_entry = entity_registry.async_get(self.entity_id)
-                if entity_entry and entity_entry.name:
-                    user_has_override = True
-
-            if user_has_override:
-                self._previous_circuit_name = current_circuit_name
-            elif self._previous_circuit_name is _NAME_UNSET:
+            # One path for both modes, whether or not the user has named this
+            # entity: their name is the entity's own and the reload leaves it
+            # alone, while the circuit's name is the device's, which a skipped
+            # reload would leave on the old one.
+            if self._previous_circuit_name is _NAME_UNSET:
                 _LOGGER.info(
-                    "First update: syncing entity name to panel name '%s' for switch, requesting reload",
+                    "First update: syncing circuit device name to panel name '%s' for switch, requesting reload",
                     current_circuit_name,
                 )
                 self._previous_circuit_name = current_circuit_name
@@ -225,9 +236,6 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:
         """Return panel position attributes for this circuit."""
-        if not self.coordinator.data:
-            return None
-
         circuit = self.coordinator.data.circuits.get(self._circuit_id)
         if not circuit:
             return None
@@ -309,6 +317,9 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
         address, and a `FAILED` outcome that resolved one and was never handed
         over -- are raised by `_async_control`, which every control in this
         integration shares.
+
+        The circuit is named as its own device is shown, the user's name for it
+        included.
         """
         client = self.coordinator.client
         await self._async_control(
@@ -316,12 +327,7 @@ class SpanPanelCircuitsSwitch(SpanPanelEntity, SwitchEntity):
             command=f"a relay command for {self.entity_id}",
             failed_key="circuit_relay_failed",
             not_delivered_key="circuit_relay_not_delivered",
-            placeholders={
-                "circuit": construct_circuit_label(
-                    self.coordinator.data.circuits.get(self._circuit_id),
-                    self._circuit_id,
-                )
-            },
+            placeholders={"circuit": self._displayed_device_name()},
         )
 
         self._attr_is_on = is_on
@@ -370,7 +376,6 @@ class SpanPanelControlLockSwitch(SpanPanelEntity, SwitchEntity, RestoreEntity):
         coordinator: SpanPanelCoordinator,
         lock: ControlLock,
         policy: ControlPolicy,
-        device_name: str,
     ) -> None:
         """Bind the entity to this entry's single lock object."""
         super().__init__(coordinator)
@@ -378,7 +383,11 @@ class SpanPanelControlLockSwitch(SpanPanelEntity, SwitchEntity, RestoreEntity):
         self._lock = lock
         self._policy = policy
         self._relock_timer: CALLBACK_TYPE | None = None
-        self._attr_device_info = snapshot_to_device_info(snapshot, device_name)
+        # The panel's device, described by the one builder every panel entity
+        # uses. Home Assistant writes whichever description it registers last
+        # over the device, field by field, so one that left out the host here
+        # cleared the panel's Visit link whenever this switch came last.
+        self._attr_device_info = self._build_device_info(coordinator, snapshot)
         self._attr_unique_id = f"span_{snapshot.serial_number}_control_lock"
 
     async def async_added_to_hass(self) -> None:
@@ -401,6 +410,24 @@ class SpanPanelControlLockSwitch(SpanPanelEntity, SwitchEntity, RestoreEntity):
         if last_state is not None and last_state.state == STATE_OFF:
             self._lock.resume_disarm(await self._async_restored_relock_seconds())
         self._async_schedule_relock_write()
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep the lock and its countdown across an edit to this switch's id.
+
+        Defined so that Core changes this switch's id in place: this class
+        defines `async_added_to_hass`, and Core removes and adds again an entity
+        whose class defines an add hook unless that class or a subclass of it
+        defines this method (`SpanPanelEntity.async_entity_id_changed`).
+
+        Nothing is needed beyond the base class's. The armed state lives in
+        `ControlLock`, which is the entry's, so in place it is not read back
+        from the last run. The scheduled relock write calls back into this
+        switch, which writes under whatever id it has by then, so it falls due
+        at the deadline it always had. Core moves the restore-state tracking to
+        the new id, so the next run restores the lock from it.
+        """
+        super().async_entity_id_changed(old_entity_id)
 
     async def _async_restored_relock_seconds(self) -> float | None:
         """Return what is left of the previous run's auto-relock window.
@@ -546,6 +573,16 @@ async def async_setup_entry(
     policy = config_entry.runtime_data.control_policy
     snapshot: SpanPanelSnapshot = config_entry.runtime_data.setup_snapshot
 
+    # Under `disabled` no control entity is created, the control lock's
+    # included, and their registry entries are kept. Choosing Nobody is the
+    # user's decision about every control, reversed by the user, and the README
+    # promises it deletes nothing. A control the panel withdraws is the panel's
+    # decision about one circuit, and is removed below. Either way Core restores
+    # a returning control's entity id, name and area, so keeping these entries
+    # is a promise, not a safeguard.
+    if policy.mode is ControlMode.DISABLED:
+        return
+
     # Get device name from config entry data
     _device_name = config_entry.data.get("device_name", config_entry.title)
 
@@ -559,20 +596,8 @@ async def async_setup_entry(
                 coordinator,
                 config_entry.runtime_data.control_lock,
                 policy,
-                _device_name,
             )
         )
-
-    # Under `disabled` the control entities are not created and their registry
-    # entries are kept. Choosing Nobody is the user's decision about every
-    # control, reversed by the user, and the README promises it deletes nothing.
-    # A control the panel withdraws is the panel's decision about one circuit,
-    # and is removed below. Either way Core restores a returning control's
-    # entity id, name and area, so keeping these entries is a promise, not a
-    # safeguard.
-    if policy.mode is ControlMode.DISABLED:
-        async_add_entities(entities)
-        return
 
     remove_withdrawn_controls(
         er.async_get(hass),
@@ -588,7 +613,7 @@ async def async_setup_entry(
     for circuit_id, circuit_data in snapshot.circuits.items():
         if not circuit_has_a_breaker_switch(circuit_data):
             continue
-        entities.append(SpanPanelCircuitsSwitch(coordinator, circuit_id, _device_name))
+        entities.append(SpanPanelCircuitsSwitch(coordinator, snapshot, circuit_id, _device_name))
 
     # Always on, which only SPAN's cloud can write: its connection, or a linked account.
     if offers_load_settings(config_entry):

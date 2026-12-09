@@ -31,8 +31,13 @@ from .const import (
     PANEL_CA_PENDING,
 )
 from .counter_plausibility import implausible_counters
-from .helpers import has_pv, identity_digest, outside_meter_label, shared_relay_groups
-from .runtime import SpanPanelConfigEntry
+from .helpers import (
+    has_solar_source,
+    identity_digest,
+    outside_meter_label,
+    shared_relay_groups,
+)
+from .runtime import SpanPanelConfigEntry, loaded_runtime_data
 from .schema_validation import SchemaFindings
 
 if TYPE_CHECKING:
@@ -185,9 +190,7 @@ class DeviceTreeBlock(TypedDict):
     """
 
     device_tree: MaskedTree | None
-    device_tree_unavailable: NotRequired[
-        Literal["flat_data_model", "not_described", "cloud_connection"]
-    ]
+    device_tree_unavailable: NotRequired[Literal["not_described", "cloud_connection"]]
 
 
 def _device_tree(client: SpanMqttClient) -> DeviceTreeBlock:
@@ -199,21 +202,16 @@ def _device_tree(client: SpanMqttClient) -> DeviceTreeBlock:
     whole and never reads a wire value itself.
 
     The tree is the adapter's last view, so a panel that has gone offline still
-    reports it -- that is the report a maintainer most needs. `flat_data_model`
-    is a schema 0 panel, which publishes no device tree; `not_described` is a
-    parent/child panel whose root device has not described itself yet;
-    `cloud_connection` is a panel read through SPAN's cloud, which carries no
-    device tree at all.
+    reports it -- that is the report a maintainer most needs. `not_described` is
+    a panel whose root device has not described itself yet; `cloud_connection`
+    is a panel read through SPAN's cloud, which carries no device tree at all.
     """
     if not hasattr(client, "masked_tree"):
         return {"device_tree": None, "device_tree_unavailable": "cloud_connection"}
     tree = client.masked_tree()
     if tree is not None:
         return {"device_tree": tree}
-    reason: Literal["flat_data_model", "not_described"] = (
-        "flat_data_model" if client.schema_major == "schema_0" else "not_described"
-    )
-    return {"device_tree": None, "device_tree_unavailable": reason}
+    return {"device_tree": None, "device_tree_unavailable": "not_described"}
 
 
 class AdoptedDeviceRow(TypedDict):
@@ -329,13 +327,13 @@ class PvBlock(TypedDict):
 
 
 def _pv_power_without_source(snapshot: SpanPanelSnapshot) -> float | None:
-    """Return PV power the panel reports while it has no solar source, or None.
+    """Return the PV flow the panel publishes with no solar source to attribute it to, or None.
 
-    A valued, non-zero figure is the evidence: 0.0 is what a panel with a battery
-    and no solar publishes, and an unpublished figure says nothing.
+    Reported as published, 0.0 included. Such a flow makes the Solar device on
+    its own (`has_pv`), with no inverter or solar circuit behind it.
     """
     power = snapshot.power_flow_pv
-    if power is None or power == 0 or has_pv(snapshot):
+    if power is None or has_solar_source(snapshot):
         return None
     return power
 
@@ -406,12 +404,32 @@ def _panel_ca(entry: SpanPanelConfigEntry) -> dict[str, Any]:
         return {"pinned": True, "pending": False, "fingerprint_error": str(err)}
 
 
+def _not_loaded(entry: SpanPanelConfigEntry) -> dict[str, object]:
+    """Report why an entry with no runtime data is not loaded, and the entry itself.
+
+    Home Assistant offers the download for every entry, loaded or not, and an
+    entry setup refused has nothing else to report. A panel on spanos2 firmware
+    is the common case: setup refuses it and retries, and its owner is the one
+    most likely to download diagnostics. `state` and `reason` are what Home
+    Assistant shows on the entry's card; the config entry is redacted as a
+    loaded entry's is.
+    """
+    return {
+        "config_entry": async_redact_data(entry.as_dict(), TO_REDACT),
+        "state": entry.state.value,
+        "reason": entry.reason,
+    }
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
     entry: SpanPanelConfigEntry,
 ) -> dict[str, Any]:
-    """Return diagnostics for a config entry."""
-    coordinator = entry.runtime_data.coordinator
+    """Return diagnostics for a config entry, or why it is not loaded when it has no runtime data."""
+    runtime_data = loaded_runtime_data(entry)
+    if runtime_data is None:
+        return _not_loaded(entry)
+    coordinator = runtime_data.coordinator
     snapshot = coordinator.data
 
     panel_data: dict[str, Any] = {
@@ -488,15 +506,20 @@ async def async_get_config_entry_diagnostics(
         # count in the Energy dashboard for what it is.
         "shared_meter_groups": shared_meter_groups(snapshot.circuits),
         "shared_relay_groups": shared_relay_groups(snapshot.circuits),
+        # The package ratings the user copied from the SPAN app, keyed by circuit
+        # id as `circuits` is, with the spaces each was copied for, and the ones
+        # the rule removed that the notice still lists, none once it is
+        # dismissed. Labels are circuit names, which `circuits` already carries.
+        "package_ratings": coordinator.package_rating_manager.diagnostics(snapshot),
         # Counter readings beyond what the circuit's breaker could ever have
         # passed: shown as published, never used as the dip baseline.
         "implausible_counters": [asdict(row) for row in implausible_counters(snapshot)],
-        # Solar power the panel reports with no solar source to attribute it to:
-        # the earliest sign that where this firmware says its solar is has moved.
+        # PV power the panel publishes with no solar source to attribute it to:
+        # the Solar device then has no inverter or solar circuit behind it.
         "pv_power_without_source_w": _pv_power_without_source(snapshot),
         "evse": evse_data,
         "battery": battery_data,
-        "pv": _pv(snapshot, entry.runtime_data.pv_binding),
+        "pv": _pv(snapshot, runtime_data.pv_binding),
         "coordinator": {
             "panel_offline": coordinator.panel_offline,
             "last_update_success": coordinator.last_update_success,
@@ -509,5 +532,5 @@ async def async_get_config_entry_diagnostics(
         # Keys and enum values only -- no wire values, no user free text (names
         # and icons live in Core's registry, not here). Same withholding rules
         # as the adoption block above.
-        "adopted_curation": entry.runtime_data.curation.as_dicts(),
+        "adopted_curation": runtime_data.curation.as_dicts(),
     }

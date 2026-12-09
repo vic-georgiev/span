@@ -31,6 +31,8 @@ EVENT_BUS_TARGET = "event_bus"
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
+    from .package_ratings import JudgedState
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -38,9 +40,9 @@ def format_notification(
     *,
     alert_type: str,
     alert_name: str,
-    alert_id: str,
+    entity_id: str,
     current_a: float,
-    breaker_rating_a: float,
+    monitoring_rating_a: float,
     threshold_pct: int,
     utilization_pct: float,
     window_duration_s: int | None,
@@ -50,12 +52,29 @@ def format_notification(
 ) -> tuple[str, str]:
     """Format notification title and message using templates.
 
+    `alert_name` is the point's name as Home Assistant shows it, which the
+    `{name}` placeholder carries, and `entity_id` the entity it is shown under,
+    which `{entity_id}` carries. `monitoring_rating_a` is the rating the point
+    was judged against, which the `{breaker_rating_a}` placeholder carries.
+
     Available placeholders:
-        {name}            - Circuit/mains friendly name
-        {entity_id}       - Entity ID (e.g. sensor.kitchen_current)
+        {name}            - The circuit's name as Home Assistant shows it: the
+                            name the user gave its device, else the name the
+                            device is registered under, those of circuits that
+                            share a meter joined with " + "; or the mains leg
+                            (e.g. "Mains Upstream L1")
+        {entity_id}       - The entity ID of the circuit's Current sensor, or
+                            its Power sensor where it has none, that of the
+                            circuit `alert_id` names for circuits that share a
+                            meter; for the mains, the leg's Current sensor
+                            (e.g. sensor.kitchen_current)
         {alert_type}      - "spike" or "continuous_overload"
         {current_a}       - Current draw in amps (e.g. 18.3)
-        {breaker_rating_a}- Breaker rating in amps (e.g. 20)
+        {breaker_rating_a}- The rating in amps the circuit is judged against (e.g. 20):
+                            both breakers of a package copied from the SPAN
+                            app where it applies, else the panel's breaker
+                            rating. The name is kept so existing templates
+                            still work.
         {threshold_pct}   - Configured threshold percentage
         {utilization_pct} - Actual utilization percentage
         {window_m}        - Window duration in minutes (continuous only)
@@ -64,10 +83,10 @@ def format_notification(
     window_m = (window_duration_s or 0) // 60
     template_vars = {
         "name": alert_name,
-        "entity_id": alert_id,
+        "entity_id": entity_id,
         "alert_type": alert_type,
         "current_a": f"{current_a:.1f}",
-        "breaker_rating_a": f"{breaker_rating_a:.0f}",
+        "breaker_rating_a": f"{monitoring_rating_a:.0f}",
         "threshold_pct": str(threshold_pct),
         "utilization_pct": str(utilization_pct),
         "window_m": str(window_m),
@@ -82,7 +101,7 @@ def format_notification(
     except (KeyError, ValueError):
         message = (
             f"{alert_name} at {current_a:.1f}A "
-            f"({utilization_pct}% of {breaker_rating_a:.0f}A rating) at {local_time or ''}"
+            f"({utilization_pct}% of {monitoring_rating_a:.0f}A rating) at {local_time or ''}"
         )
     return title, message
 
@@ -154,16 +173,42 @@ def dispatch_alert(
     alert_type: str,
     alert_name: str,
     alert_id: str,
+    entity_id: str,
     alert_source: str,
     current_a: float,
-    breaker_rating_a: float,
+    breaker_rating_a: float | None,
+    monitoring_rating_a: float,
+    monitoring_rating_user_set: bool,
+    package_ratings_a: list[int] | None,
+    package_ratings_state: JudgedState | None,
     threshold_pct: int,
     utilization_pct: float,
     panel_serial: str,
     window_duration_s: int | None = None,
     over_threshold_since: str | None = None,
 ) -> None:
-    """Dispatch alert through all enabled notification channels."""
+    """Dispatch alert through all enabled notification channels.
+
+    `alert_name` is the point's name as Home Assistant shows it, the user's
+    where they renamed the circuit's device: the name a person finds the circuit
+    under, which the event's `alert_name`, the text's `{name}` and the log line
+    all carry. `alert_id` is the point's id, which the event carries and a
+    rename never changes, and `entity_id` the entity the point is shown under,
+    which only the text's `{entity_id}` carries.
+
+    The event payload carries the ratings as `get_monitoring_status` does:
+    `breaker_rating_a` is the panel's rating (a shared meter's capacity over its
+    members' ratings, None if any is unknown), `monitoring_rating_a` the rating the
+    alert judged against, `monitoring_rating_user_set` whether that comes from a
+    package the user copied, `package_ratings_a` the ratings the user copied from
+    the SPAN app, and `package_ratings_state` what that copy is, both None where
+    there is none, as for a shared meter and the mains. A copy that applies is what
+    `monitoring_rating_a` is the capacity of; one kept on averaged legs is not
+    applied, and the alert judged the circuit against the panel's rating. A
+    structured reader is never handed the user's judgement as the breaker rating.
+    The text's `{breaker_rating_a}` placeholder carries the judged value, so the
+    message and its threshold agree.
+    """
     # `%-I` is glibc-only; strip any leading zero ourselves for portability.
     local_time = dt_util.now().strftime("%I:%M %p").lstrip("0")
 
@@ -174,6 +219,10 @@ def dispatch_alert(
         "alert_type": alert_type,
         "current_a": round(current_a, 1),
         "breaker_rating_a": breaker_rating_a,
+        "monitoring_rating_a": monitoring_rating_a,
+        "monitoring_rating_user_set": monitoring_rating_user_set,
+        "package_ratings_a": package_ratings_a,
+        "package_ratings_state": package_ratings_state,
         "threshold_pct": threshold_pct,
         "utilization_pct": utilization_pct,
         "panel_serial": panel_serial,
@@ -196,9 +245,9 @@ def dispatch_alert(
     title, message = format_notification(
         alert_type=alert_type,
         alert_name=alert_name,
-        alert_id=alert_id,
+        entity_id=entity_id,
         current_a=current_a,
-        breaker_rating_a=breaker_rating_a,
+        monitoring_rating_a=monitoring_rating_a,
         threshold_pct=threshold_pct,
         utilization_pct=utilization_pct,
         window_duration_s=window_duration_s,
@@ -231,7 +280,7 @@ def dispatch_alert(
         alert_type,
         current_a,
         utilization_pct,
-        breaker_rating_a,
+        monitoring_rating_a,
     )
 
 
@@ -243,9 +292,13 @@ def dispatch_test_alert(
     alert_type = "spike"
     alert_name = "Kitchen Oven"
     alert_id = "sensor.kitchen_oven_current"
+    # The sample's id has always been its sensor's entity ID, so the text's
+    # `{entity_id}` carries the same one.
+    entity_id = alert_id
     alert_source = "circuit"
     current_a = 18.3
     breaker_rating_a = 20.0
+    monitoring_rating_a = breaker_rating_a
     threshold_pct = 100
     utilization_pct = 91.5
     panel_serial = "TEST"
@@ -266,6 +319,10 @@ def dispatch_test_alert(
         "alert_type": alert_type,
         "current_a": current_a,
         "breaker_rating_a": breaker_rating_a,
+        "monitoring_rating_a": monitoring_rating_a,
+        "monitoring_rating_user_set": False,
+        "package_ratings_a": None,
+        "package_ratings_state": None,
         "threshold_pct": threshold_pct,
         "utilization_pct": utilization_pct,
         "panel_serial": panel_serial,
@@ -280,9 +337,9 @@ def dispatch_test_alert(
     title, message = format_notification(
         alert_type=alert_type,
         alert_name=alert_name,
-        alert_id=alert_id,
+        entity_id=entity_id,
         current_a=current_a,
-        breaker_rating_a=breaker_rating_a,
+        monitoring_rating_a=monitoring_rating_a,
         threshold_pct=threshold_pct,
         utilization_pct=utilization_pct,
         window_duration_s=window_duration_s,

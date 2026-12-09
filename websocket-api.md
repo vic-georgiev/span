@@ -11,8 +11,14 @@ switch, select), and sub-devices (BESS, MID, EVSE, PV) with their entities.
 A custom card rendering the physical panel needs to know which breaker slot each circuit occupies, which entity provides its power reading, which switch
 controls its relay, and so on. Without this command, the card would need to query the device registry, entity registry, and individual entity states in separate
 calls, then infer which entities belong to the same circuit by parsing naming conventions. That correlation is fragile — entity naming patterns can differ
-between installs, and EVSE feed circuit sensors live on the EVSE sub-device rather than the panel device. The topology command provides all of these
-relationships explicitly, keyed by circuit UUID, so the card reads a single structured response instead of guessing.
+between installs, each circuit's entities live on a device of the circuit's own, and EVSE feed circuit sensors live on the EVSE sub-device. The topology command
+provides all of these relationships explicitly, keyed by circuit id, so the card reads a single structured response instead of guessing.
+
+Any logged-in user may call it, administrator or not, so the sidebar dashboard and the card work for whoever is viewing them. It carries the panel's layout,
+what the panel publishes about each circuit and device, the ratings current monitoring judges each circuit against, and the registry IDs that tie them together;
+no host, credential or certificate is in it. Whether a switch or select it names can be operated is decided when it is used, by
+[Who may operate the panel](README.md#restricting-who-can-operate-the-panel) and by the user's own Home Assistant permissions. `control_access` reports their
+answer for the user asking, so a card can disable the controls that user would be refused.
 
 ### Request
 
@@ -36,23 +42,51 @@ Home Assistant's device list, which no longer holds a pre-2026.8 ID.
 
 ```json
 {
-  "serial": "nj-2316-005k6",
-  "firmware": "spanos2/r202603/05",
+  "serial": "sim-main32-0001",
+  "firmware": "spanos3/r202639/03",
   "panel_size": 32,
+  "first_position": 1,
+  "last_position": 32,
   "device_id": "abc123def456",
   "panel_device_id": "abc123def456",
   "config_entry_id": "e5f6a7b8c9d0",
   "device_name": "SPAN Panel",
+  "panel_entities": {
+    "current_power": "sensor.span_panel_current_power",
+    "site_power": "sensor.span_panel_site_power",
+    "grid_power": "sensor.span_panel_grid_power",
+    "pv_power": "sensor.span_panel_solar_pv_power",
+    "battery_power": "sensor.span_panel_battery_battery_power",
+    "battery_level": "sensor.span_panel_battery_battery_level",
+    "l1_voltage": "sensor.span_panel_l1_voltage",
+    "l2_voltage": "sensor.span_panel_l2_voltage",
+    "panel_status": "binary_sensor.span_panel_panel_status"
+  },
+  "monitoring_rating_offered": true,
+  "control_access": {
+    "may_operate": true,
+    "reason": null
+  },
   "circuits": {
     "a1b2c3d4e5f6": {
+      "device_id": "c7d8e9f0a1b2",
       "tabs": [5, 6],
       "name": "Kitchen",
+      "outside_panel": false,
+      "is_generation": false,
+      "shared_meter_group": null,
+      "shared_relay_group": null,
       "voltage": 240,
       "device_type": "circuit",
       "relay_state": "CLOSED",
       "relay_state_target": null,
       "is_user_controllable": true,
       "breaker_rating_a": 30,
+      "monitoring_rating_a": 30,
+      "monitoring_rating_user_set": false,
+      "package_ratings_a": null,
+      "package_ratings_form": "two_spaces",
+      "package_ratings_state": null,
       "always_on": false,
       "priority": "SOC_THRESHOLD",
       "priority_target": null,
@@ -69,14 +103,24 @@ Home Assistant's device list, which no longer holds a pre-2026.8 ID.
       }
     },
     "f6e5d4c3b2a1": {
+      "device_id": "d8e9f0a1b2c3",
       "tabs": [15],
       "name": "Master Bedroom",
+      "outside_panel": false,
+      "is_generation": false,
+      "shared_meter_group": null,
+      "shared_relay_group": null,
       "voltage": 120,
       "device_type": "circuit",
       "relay_state": "CLOSED",
       "relay_state_target": null,
       "is_user_controllable": true,
       "breaker_rating_a": 15,
+      "monitoring_rating_a": 15,
+      "monitoring_rating_user_set": false,
+      "package_ratings_a": null,
+      "package_ratings_form": "one_space",
+      "package_ratings_state": null,
       "always_on": false,
       "priority": "NEVER",
       "priority_target": null,
@@ -87,6 +131,7 @@ Home Assistant's device list, which no longer holds a pre-2026.8 ID.
       }
     }
   },
+  "shared_meter_groups": {},
   "sub_devices": {
     "device_id_bess": {
       "name": "SPAN Panel Battery",
@@ -172,41 +217,167 @@ Home Assistant's device list, which no longer holds a pre-2026.8 ID.
 
 #### Top Level
 
-| Field             | Type        | Description                                            |
-| ----------------- | ----------- | ------------------------------------------------------ |
-| `serial`          | string      | Panel serial number                                    |
-| `firmware`        | string      | Panel firmware version                                 |
-| `panel_size`      | int or null | Total breaker spaces (e.g., 32, 40)                    |
-| `device_id`       | string      | HA device registry ID (echoed from request)            |
-| `panel_device_id` | string      | The panel's current HA device registry ID              |
-| `config_entry_id` | string      | The config entry that owns the panel                   |
-| `device_name`     | string      | HA device display name                                 |
-| `circuits`        | object      | Circuit UUID keyed map (see below)                     |
-| `sub_devices`     | object      | HA device ID keyed map of BESS/MID/EVSE/PV (see below) |
-| `reserved`        | array       | Breakers SPAN API leaves out (see below)               |
+| Field                       | Type        | Description                                                                                                                                                 |
+| --------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serial`                    | string      | Panel serial number                                                                                                                                         |
+| `firmware`                  | string      | Panel firmware version                                                                                                                                      |
+| `panel_size`                | int or null | Total breaker spaces (e.g., 32, 40)                                                                                                                         |
+| `first_position`            | int or null | The panel's first breaker position (see below)                                                                                                              |
+| `last_position`             | int or null | The panel's last breaker position (see below)                                                                                                               |
+| `device_id`                 | string      | HA device registry ID (echoed from request)                                                                                                                 |
+| `panel_device_id`           | string      | The panel's current HA device registry ID                                                                                                                   |
+| `config_entry_id`           | string      | The config entry that owns the panel                                                                                                                        |
+| `device_name`               | string      | HA device display name                                                                                                                                      |
+| `panel_entities`            | object      | Role-keyed map of the entity IDs of the panel's own readings and its status (see below)                                                                     |
+| `monitoring_rating_offered` | bool        | Whether `set_circuit_package_ratings` takes ratings on this panel: false where the panel publishes each circuit of a multi-load breaker with its own rating |
+| `control_access`            | object      | Whether the user asking may operate the panel, and if not, why (see below)                                                                                  |
+| `circuits`                  | object      | Circuit id keyed map (see below)                                                                                                                            |
+| `shared_meter_groups`       | object      | Each group of circuits that share a meter, keyed by the group key its members carry in `shared_meter_group` (see below); empty where no meter is shared     |
+| `sub_devices`               | object      | HA device ID keyed map of BESS/MID/EVSE/PV (see below)                                                                                                      |
+| `reserved`                  | array       | Breakers SPAN API leaves out (see below)                                                                                                                    |
+
+`first_position` and `last_position` say which breaker positions the panel has, occupied or not: the reported model's range where the integration knows the
+model, otherwise the lowest and highest occupied spaces, and null where neither is known. `circuits` lists only the circuits that are there, so a position in
+the range that no circuit's `tabs` include is an empty space.
+
+#### Panel Entity Roles
+
+| Role                    | Domain        | Entity                |
+| ----------------------- | ------------- | --------------------- |
+| `current_power`         | sensor        | Current Power         |
+| `site_power`            | sensor        | Site Power            |
+| `grid_power`            | sensor        | Grid Power            |
+| `feedthrough_power`     | sensor        | Feed Through Power    |
+| `pv_power`              | sensor        | PV Power              |
+| `battery_power`         | sensor        | Battery Power         |
+| `battery_level`         | sensor        | Battery Level         |
+| `dsm_state`             | sensor        | DSM Grid State        |
+| `main_breaker_rating`   | sensor        | Main Breaker Rating   |
+| `upstream_l1_current`   | sensor        | Upstream L1 Current   |
+| `upstream_l2_current`   | sensor        | Upstream L2 Current   |
+| `downstream_l1_current` | sensor        | Downstream L1 Current |
+| `downstream_l2_current` | sensor        | Downstream L2 Current |
+| `l1_voltage`            | sensor        | L1 Voltage            |
+| `l2_voltage`            | sensor        | L2 Voltage            |
+| `panel_status`          | binary_sensor | Panel Status          |
+
+The roles are read from the entity registry: a role is present while its entity is registered for this panel, enabled or not, and omitted otherwise. A panel set
+up without a battery, for example, has no `battery_power` or `battery_level`. Each value is the entity's current ID, so a renamed entity is still found.
+`panel_status` stays available while the panel is offline, so a consumer can watch it for whether the panel is online.
+
+#### Control Access Object
+
+| Field         | Type        | Description                                                                                            |
+| ------------- | ----------- | ------------------------------------------------------------------------------------------------------ |
+| `may_operate` | bool        | Whether the user asking may operate the panel's relay and priority controls                            |
+| `reason`      | string/null | Why not: `control_disabled`, `admin_only` or `read_only` (see below); null where `may_operate` is true |
+
+`reason` is the first of these that applies:
+
+| Reason             | Meaning                                                                                                                                             |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `control_disabled` | **Who may operate the panel** is `Nobody`, so no one may                                                                                            |
+| `admin_only`       | **Who may operate the panel** is `Administrators only` and the user is not an administrator                                                         |
+| `read_only`        | The user's Home Assistant permissions let them control none of the relay switches and priority selects named in `circuits`, as for a read-only user |
+
+The answer is for the user the WebSocket connection is authenticated as, so two users asking about the same panel can be told different things. The first two
+come from the rule the integration refuses a control command by, and hold for every control it sends the panel: circuit relays and priorities, the GFE override,
+EVSE charge limits and locks, and adopted controls. `read_only` is judged over the relay switches and priority selects alone, so for any other control
+`may_operate` true does not say the user's permissions allow it. `read_only` comes from Home Assistant, which refuses a user without control permission before
+the integration is asked; it is never reported for an administrator, whose permissions Home Assistant does not check, nor for a panel whose circuits name no
+relay switch or priority select. A user who may control some of those controls but not others may operate the panel, and is refused the others one at a time.
+
+A card that disables its relay and priority controls where `may_operate` is false therefore offers them only to a user who may operate at least one of them. The
+answer says nothing about the control lock, which can be armed or disarmed while a page is open and which its switch reports, nor about the relay debounce.
+**Allow control without a logged-in user** never applies, because a WebSocket connection always has a logged-in user. Changing **Who may operate the panel**
+reloads the entry, and the topology then answers by the new setting.
 
 #### Circuit Object
 
-| Field                  | Type          | Description                                                                                     |
-| ---------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
-| `tabs`                 | int[]         | Sorted breaker slot positions (1-indexed)                                                       |
-| `name`                 | string/null   | Circuit name from the panel (null if unnamed)                                                   |
-| `voltage`              | int/null      | 120 (single tab), 240 (double tab), or null where the pole count does not say                   |
-| `device_type`          | string        | `circuit`, `pv`, or `evse`                                                                      |
-| `relay_state`          | string        | `CLOSED`, `OPEN`, or `UNKNOWN`                                                                  |
-| `relay_state_target`   | string/null   | The relay state last commanded and not yet reached, or null                                     |
-| `always_on`            | bool          | Whether the panel keeps this circuit on and offers no relay control                             |
-| `priority`             | string        | Shed priority as the panel publishes it: `NEVER`, `SOC_THRESHOLD`, `OFF_GRID` or `UNKNOWN`      |
-| `priority_target`      | string/null   | The priority last commanded and not yet reached, or null                                        |
-| `is_never_backup`      | bool          | Whether the panel pins the priority, so it cannot be set                                        |
-| `is_user_controllable` | bool          | Whether the circuit relay can be toggled                                                        |
-| `breaker_rating_a`     | float/null    | Breaker amperage rating (null if not reported)                                                  |
-| `protection_functions` | string[]/null | What the breaker protects against: `OVERCURRENT`, `SHORT_CIRCUIT`, `GROUND_FAULT`, `ARC_FAULT`  |
-| `feeds_role`           | string/null   | What the circuit feeds: `LOADS`, `SUBPANEL`, `SOLAR`, `STORAGE`, `GENERATOR`, `MIXED`, `UNUSED` |
-| `powerup_managed`      | bool/null     | Whether PowerUp (SPAN's power control system) manages the circuit                               |
-| `powerup_rank`         | int/null      | The circuit's rank in PowerUp                                                                   |
-| `relay_requester`      | string        | What last moved the relay, as the panel reports it (`USER`, `LOAD_SHED`, `PCS`, `NONE`...)      |
-| `entities`             | object        | Role-keyed map of entity IDs (see below)                                                        |
+| Field                        | Type          | Description                                                                                                                                                                                  |
+| ---------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `device_id`                  | string/null   | HA device registry ID of the circuit's own device, a child device of the panel's; null where the circuit has none                                                                            |
+| `tabs`                       | int[]         | Sorted breaker slot positions (1-indexed)                                                                                                                                                    |
+| `name`                       | string/null   | Circuit name from the panel (null if unnamed)                                                                                                                                                |
+| `outside_panel`              | bool          | Whether the circuit is a meter outside the panel, such as a remote current transformer                                                                                                       |
+| `is_generation`              | bool          | Whether the circuit's power and energy read as generation, such as solar                                                                                                                     |
+| `shared_meter_group`         | string/null   | The key of the group of circuits that share this circuit's meter, or null                                                                                                                    |
+| `shared_relay_group`         | string/null   | The key of the group of circuits that share this circuit's relay, or null                                                                                                                    |
+| `voltage`                    | int/null      | 120 (single tab), 240 (double tab), or null where the pole count does not say                                                                                                                |
+| `device_type`                | string        | `circuit`, `pv`, or `evse`                                                                                                                                                                   |
+| `relay_state`                | string        | `CLOSED`, `OPEN`, or `UNKNOWN`                                                                                                                                                               |
+| `relay_state_target`         | string/null   | The relay state last commanded and not yet reached, or null                                                                                                                                  |
+| `always_on`                  | bool          | Whether the panel keeps this circuit on and offers no relay control                                                                                                                          |
+| `priority`                   | string        | Shed priority as the panel publishes it: `NEVER`, `SOC_THRESHOLD`, `OFF_GRID` or `UNKNOWN`                                                                                                   |
+| `priority_target`            | string/null   | The priority last commanded and not yet reached, or null                                                                                                                                     |
+| `is_never_backup`            | bool          | Whether the panel pins the priority, so it cannot be set                                                                                                                                     |
+| `is_user_controllable`       | bool          | Whether the circuit relay can be toggled                                                                                                                                                     |
+| `breaker_rating_a`           | float/null    | The breaker's rating as the panel publishes it (null if not reported); copied package ratings never change it                                                                                |
+| `protection_functions`       | string[]/null | What the breaker protects against: `OVERCURRENT`, `SHORT_CIRCUIT`, `GROUND_FAULT`, `ARC_FAULT`                                                                                               |
+| `feeds_role`                 | string/null   | What the circuit feeds: `LOADS`, `SUBPANEL`, `SOLAR`, `STORAGE`, `GENERATOR`, `MIXED`, `UNUSED`                                                                                              |
+| `powerup_managed`            | bool/null     | Whether PowerUp (SPAN's power control system) manages the circuit                                                                                                                            |
+| `powerup_rank`               | int/null      | The circuit's rank in PowerUp                                                                                                                                                                |
+| `relay_requester`            | string        | What last moved the relay, as the panel reports it (`USER`, `LOAD_SHED`, `PCS`, `NONE`...)                                                                                                   |
+| `monitoring_rating_a`        | float/null    | What current monitoring judges this circuit against: both breakers of the package the user copied from the SPAN app where it applies, else the panel's rating (null where nothing is judged) |
+| `monitoring_rating_user_set` | bool          | Whether the copied package applies, so `monitoring_rating_a` differs from `breaker_rating_a`                                                                                                 |
+| `package_ratings_a`          | int[]/null    | The package's breaker ratings the user copied from the SPAN app, in its order, the first the panel's; kept in every `package_ratings_state`, null where there is none                        |
+| `package_ratings_form`       | string/null   | The form a copy of the circuit's package takes: `one_space` or `two_spaces`, for a circuit in one space or across two; null where none can be entered (see below)                            |
+| `package_ratings_state`      | string/null   | What the stored copy is: `applies`, `pending` or `averaged_legs` (see below); null where there is none                                                                                       |
+| `entities`                   | object        | Role-keyed map of entity IDs (see below)                                                                                                                                                     |
+
+`package_ratings_form` is null where the panel describes its multi-load breakers, where the circuit is a meter outside the panel or publishes no rating, and
+where it lists no space or more than two. A consumer draws a field for a copy exactly where it is not null. `package_ratings_state` is `applies` while the copy
+is judged against both breakers, and `pending` while it waits on a value not yet arrived, with nothing judged. Where a copy for one space would apply, a copy
+across two spaces is `averaged_legs`: kept but never applied, because the panel reports the average of the circuit's two legs, which can hide an overloaded leg,
+so the circuit is judged against the panel's rating. A consumer reads what a copy is from `package_ratings_state`, never from the circuit's spaces.
+
+`get_monitoring_status` reports the same six fields, `breaker_rating_a` to `package_ratings_state`, on each circuit entry. For circuits that share a meter,
+`breaker_rating_a` and `monitoring_rating_a` are both the group's capacity over its members' panel ratings, null while unknown (see the Shared Meter Group
+Object), `monitoring_rating_user_set` is false and `package_ratings_a`, `package_ratings_form` and `package_ratings_state` null: only a panel that describes its
+breakers names shared meters, and no circuit on such a panel holds a copied package. The mains entry carries the six keys too: `breaker_rating_a` and
+`monitoring_rating_a` are both its rating, `monitoring_rating_user_set` is false and the other three null. While monitoring is enabled, the status root also
+carries `monitoring_rating_offered`, with the meaning it has at the top level here, so a consumer that reads only the status need not fetch the topology for it.
+`utilization_pct` is measured against `monitoring_rating_a`. While a point's monitoring is off (`monitoring_enabled` false), its entry reports
+`utilization_pct`, `last_current_a` and `over_threshold_since` as null, there being no judgement; `last_spike_alert` and `last_continuous_alert` stay, as
+history. Turning monitoring back on resumes the figures from the next reading, with no window carried over from before.
+
+A meter outside the panel occupies no breaker space and has no relay, so it has no slot in the breaker grid and no switch. A group key is the id of the group's
+first member, with the digits in ids compared as numbers (`circuit-9` before `circuit-10`), and every member of the group carries it; `shared_meter_group` keys
+the group's record in `shared_meter_groups`.
+
+#### Shared Meter Group Object
+
+| Field                        | Type       | Description                                                                                                                   |
+| ---------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `members`                    | string[]   | The group's circuit ids, the key first                                                                                        |
+| `breaker_rating_a`           | float/null | The group's capacity over the ratings the panel publishes (null while any member's is unknown)                                |
+| `monitoring_rating_a`        | float/null | What current monitoring judges the meter against: the same capacity as `breaker_rating_a`, no member holding a copied package |
+| `monitoring_rating_user_set` | bool       | Always false: a panel that names shared meters describes its breakers, so no member holds a package copied from the SPAN app  |
+
+Two 15 A circuits on one tandem breaker, for example, each carry `"shared_meter_group": "b1c2d3e4f5a6"`, and the topology answers:
+
+```json
+{
+  "shared_meter_groups": {
+    "b1c2d3e4f5a6": {
+      "members": ["b1c2d3e4f5a6", "c2d3e4f5a6b1"],
+      "breaker_rating_a": 30,
+      "monitoring_rating_a": 30,
+      "monitoring_rating_user_set": false
+    }
+  }
+}
+```
+
+A group's capacity is what its heaviest space can carry: for each space, the ratings of the members that list it are added, and the largest total is the
+capacity, because the panel reports a two-pole meter's current as the larger of its two legs. A tandem or a quad comes to the sum of its ratings; a tandem-quad
+comes to its two-pole rating plus the larger of its single-pole ones. A member listing no space leaves the capacity null. `get_monitoring_status` reports the
+same capacities on each member's entry, and the card reads them here rather than adding the members' ratings up. Each circuit's own `breaker_rating_a` stays
+that circuit's rating.
+
+Each circuit entry of `get_monitoring_status` also names the point it is judged as: `basis` is `circuit` for a circuit judged alone and `group` for circuits
+that share a meter, and `point_id` is the id of the circuit the point is keyed by, the group's key for a shared meter. Every member of a group carries the
+group's `point_id` and the same judgement, so count each `point_id` once.
 
 #### Reserved Breaker Object
 
@@ -269,13 +440,12 @@ inverter repeats; `vendor` and `model` are read live, as the PV Vendor and PV Pr
 
 ### Errors
 
-| Code             | Description                                   |
-| ---------------- | --------------------------------------------- |
-| device_not_found | The device_id does not exist in HA            |
-| not_span_panel   | The device is not a SPAN Panel device         |
-| not_panel_device | The device_id is a sub-device, not the panel  |
-| not_loaded       | The integration or config entry is not loaded |
-| no_data          | The coordinator has no panel data yet         |
+| Code             | Description                                                        |
+| ---------------- | ------------------------------------------------------------------ |
+| device_not_found | The device_id does not exist in HA                                 |
+| not_span_panel   | The device is not a SPAN Panel device                              |
+| not_panel_device | The device_id is a sub-device or a circuit's device, not the panel |
+| not_loaded       | The integration or config entry is not loaded                      |
 
 ### Usage from a Custom Card
 
@@ -285,7 +455,7 @@ const topology = await this.hass.callWS({
   device_id: this._config.device_id,
 });
 
-// topology.circuits is keyed by circuit UUID
+// topology.circuits is keyed by circuit id
 for (const [circuitId, circuit] of Object.entries(topology.circuits)) {
   // circuit.tabs => [5, 6] (breaker positions)
   // circuit.entities.power => "sensor.span_panel_kitchen_power"
@@ -298,6 +468,23 @@ for (const [circuitId, circuit] of Object.entries(topology.circuits)) {
 Each panel is a separate config entry with its own device ID. To render multiple panels, call `span_panel/panel_topology` once per panel device ID. The response
 is scoped to a single panel — circuits, sub-devices, and entity mappings from other panels are never included.
 
+## Events
+
+### `span_panel_package_ratings_changed`
+
+Fired on the Home Assistant event bus whenever the package ratings stored for a panel, or what they are judged as, change: a package is set or cleared, or a new
+snapshot removes one or changes its `package_ratings_state`. A consumer showing `monitoring_rating_a`, `package_ratings_a` or `package_ratings_state` re-fetches
+`span_panel/panel_topology` on receiving it.
+
+| Field             | Type          | Description                                                             |
+| ----------------- | ------------- | ----------------------------------------------------------------------- |
+| `config_entry_id` | string        | The panel's config entry; ignore events for other panels                |
+| `circuit_ids`     | array[string] | The circuits whose package ratings, or what they are judged as, changed |
+
+Subscribing to this event over the WebSocket API (`subscribe_events`) requires an administrator: Home Assistant lets any other user subscribe only to the events
+on its own allowlist, and this integration's event is not on it. Any other user reads the same ratings from `span_panel/panel_topology`, and sees a change the
+next time it fetches the topology.
+
 ## `span_panel/adopted/list`
 
 Returns every adopted row on a panel, grouped by the device card it renders on. An adopted row is a property the panel publishes that this integration models no
@@ -309,7 +496,7 @@ off a unit mislabels as often as it helps. The owner of the vendor device is not
 integration refuses to infer. Each row therefore carries not only what the wire declares but the choices Core's own maps admit for that declaration, computed
 server-side so a card never offers an option that would be refused on save.
 
-Admin only, like every command here.
+Admin only: Home Assistant refuses anyone else with `unauthorized` before the device is resolved.
 
 ### Request
 
@@ -335,7 +522,7 @@ Admin only, like every command here.
       "adopted_device": true,
       "rows": [
         {
-          "key": "nj-2316-005k6_adopted_generator-1/meter/active-power",
+          "key": "sim-main32-0001_adopted_generator-1/meter/active-power",
           "path": "meter/active-power",
           "platform": "sensor",
           "entity_id": "sensor.backup_generator_active_power",
@@ -388,13 +575,12 @@ does. Curation is keyed on the wire address rather than on a registry ID, so a r
 
 ### Errors
 
-| Code             | Description                                   |
-| ---------------- | --------------------------------------------- |
-| device_not_found | The device_id does not exist in HA            |
-| not_span_panel   | The device is not a SPAN Panel device         |
-| not_panel_device | The device_id is a sub-device, not the panel  |
-| not_loaded       | The integration or config entry is not loaded |
-| no_data          | The coordinator has no panel data yet         |
+| Code             | Description                                                        |
+| ---------------- | ------------------------------------------------------------------ |
+| device_not_found | The device_id does not exist in HA                                 |
+| not_span_panel   | The device is not a SPAN Panel device                              |
+| not_panel_device | The device_id is a sub-device or a circuit's device, not the panel |
+| not_loaded       | The integration or config entry is not loaded                      |
 
 ## `span_panel/adopted/curate`
 
@@ -410,7 +596,7 @@ result is returned. The reload is not incidental. An entity description is fixed
 entity being built again — and being built _with_ it, since a state class that first appears after states have been recorded is a statistics reset rather than a
 metadata change.
 
-Admin only, like every command here.
+Admin only: Home Assistant refuses anyone else with `unauthorized` before the device is resolved.
 
 ### Request
 
@@ -418,7 +604,7 @@ Admin only, like every command here.
 {
   "type": "span_panel/adopted/curate",
   "device_id": "<ha_device_registry_id>",
-  "key": "nj-2316-005k6_adopted_generator-1/meter/active-power",
+  "key": "sim-main32-0001_adopted_generator-1/meter/active-power",
   "record": {
     "state_class": "measurement",
     "device_class": "power",
@@ -478,9 +664,8 @@ Warnings are never refusals. They name effects the stored record does not show o
 | -------------------------- | ------------------------------------------------------------------------------------- |
 | device_not_found           | The device_id does not exist in HA                                                    |
 | not_span_panel             | The device is not a SPAN Panel device                                                 |
-| not_panel_device           | The device_id is a sub-device, not the panel                                          |
+| not_panel_device           | The device_id is a sub-device or a circuit's device, not the panel                    |
 | not_loaded                 | The integration or config entry is not loaded                                         |
-| no_data                    | The coordinator has no panel data yet                                                 |
 | unknown_key                | No curatable row on this panel carries that key                                       |
 | invalid_state_class        | A state class was asserted on a row that is not a numeric sensor                      |
 | invalid_device_class       | The value is not a device class for this row's platform                               |
