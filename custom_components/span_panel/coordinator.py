@@ -41,6 +41,7 @@ from .helpers import (
 from .id_builder import build_circuit_unique_id
 from .leaf_repairs import async_clear_leaf_name_mismatch
 from .package_rating_manager import PackageRatingManager
+from .publish_rates import PublishRates
 from .schema_repairs import async_sync_schema_issues
 from .schema_validation import SchemaFindings, evaluate_field_metadata
 from .sensor_definitions import sensor_descriptions_by_field_path
@@ -100,6 +101,7 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         """
         self._client = client
         self.timeline = PowerTimeline()
+        self.publish_rates = PublishRates()
         # The linked SPAN account's circuit names, shown in place of the
         # panel's own, which do not follow a rename (see `cloud.names`); and
         # the panel's own, kept for diagnostics.
@@ -516,6 +518,7 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         """
         if self._device_ids_changed(snapshot):
             return
+        self.publish_rates.attach(self._client)
         self.timeline.record(_epoch_time(), snapshot)
         snapshot = self._named(snapshot)
         self._mark_panel_online()
@@ -584,6 +587,7 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         await super().async_shutdown()
         if self._publisher is not None:
             self._publisher.async_shutdown()
+        self.publish_rates.detach()
 
         if self.current_monitor is not None:
             self.current_monitor.async_stop()
