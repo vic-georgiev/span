@@ -37,6 +37,7 @@ from .helpers import (
     outside_meter_label,
     shared_relay_groups,
 )
+from .publish_rates import masked_labels
 from .runtime import SpanPanelConfigEntry, loaded_runtime_data
 from .schema_validation import SchemaFindings
 
@@ -528,6 +529,8 @@ async def async_get_config_entry_diagnostics(
         # Masked by the library and safe by construction, the rule `TO_REDACT`'s
         # docstring states: nothing here is redacted again.
         **_device_tree(coordinator.client),
+        # Seconds between the changes each property arrives with, by masked label.
+        "publish_rates": coordinator.publish_rates.report(masked_labels(coordinator.client)),
         "adopted_devices": _adoption(snapshot),
         # Keys and enum values only -- no wire values, no user free text (names
         # and icons live in Core's registry, not here). Same withholding rules

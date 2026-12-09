@@ -49,6 +49,7 @@ from custom_components.span_panel.migrations import (
 )
 from custom_components.span_panel.notices import async_restore
 from custom_components.span_panel.package_rating_manager import PackageRatingManager
+from custom_components.span_panel.publish_rates import PublishRates
 from custom_components.span_panel.pv_binding import PvBinding, StoredPvBinding, resolve
 
 from .adapter_fixtures import schema_one_snapshot, schema_one_tree
@@ -572,6 +573,7 @@ def _reference_entry(
     coordinator.schema_findings = None
     coordinator.client.masked_tree.return_value = None if tree is None else _export(tree)
     coordinator.package_rating_manager = PackageRatingManager(hass, entry)
+    coordinator.publish_rates = PublishRates()
     entry.runtime_data = SpanPanelRuntimeData(
         coordinator=coordinator,
         panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
