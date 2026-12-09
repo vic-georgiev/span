@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import datetime
 import logging
 
 from homeassistant.components.frontend import async_remove_panel as async_remove_panel
 from homeassistant.components.panel_custom import async_register_panel as async_register_panel
 from homeassistant.const import CONF_HOST, Platform
-from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
@@ -22,10 +21,7 @@ from homeassistant.helpers import (
     entity_registry as er,
 )
 from homeassistant.helpers.event import async_track_time_interval
-from homeassistant.helpers.httpx_client import get_async_client
-from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.util.hass_dict import HassKey
 from span_panel_api import (
     LeafNameMismatch,
     SpanMqttClient,
@@ -33,6 +29,8 @@ from span_panel_api import (
     ca_fingerprint,
 )
 from span_panel_api.exceptions import (
+    SpanPanelAdapterIncompatibleError,
+    SpanPanelAdapterMissingError,
     SpanPanelAPIError,
     SpanPanelAuthError,
     SpanPanelCAChangedError,
@@ -60,11 +58,14 @@ from .ca_repairs import (
     async_raise_ca_unusable,
     async_raise_rest_tls_untrusted,
 )
+from .circuit_device_conversion import async_convert_circuit_entities
+from .circuit_object_ids import async_keep_circuit_id_bases_current
 from .cloud.link import cloud_account
 from .cloud.names import PULL_INTERVAL, async_pull_names
 from .config_flow_validation import (
     LeafVerdict,
     PanelCaUnusableError,
+    PanelRestTransport,
     as_port,
     async_ca_signs_panel_leaf,
     async_fetch_panel_ca,
@@ -87,23 +88,54 @@ from .const import (
     DEFAULT_MQTTS_PORT,
     DEFAULT_SNAPSHOT_INTERVAL,
     DOMAIN,
-    ENABLE_CURRENT_MONITORING,
     PANEL_CA_PENDING,
 )
 from .control_gate import ControlGate, ControlLock, ControlPolicy
+from .conversion_repairs import (
+    async_raise_breaker_switch_area_notices,
+    async_raise_conversion_notice,
+    async_registered_breaker_switches,
+)
 from .coordinator import SpanPanelCoordinator
 from .curation import async_forget_curation, async_load_curation
-from .current_monitor import CurrentMonitor
+from .current_monitor import (
+    CurrentMonitor,
+    async_adopt_legacy_enable_option,
+    async_forget_monitoring,
+)
+from .device_id_rekey import async_migrate_device_ids, entry_holds_old_ids
+from .entry_issues import async_clear_unlinked_issues, entry_removed
+from .entry_reloads import (
+    async_entry_changed,
+    async_forget_reloads,
+    async_setup_began,
+    async_setup_failed,
+    async_update_entry_data_applied,
+    async_update_entry_title_applied,
+)
 from .extension import async_notice_declined_extensions
+from .firmware_schema import (
+    FLAT_ADAPTER_KEY,
+    SchemaRead,
+    async_read_schema,
+    is_flat_adapter_error,
+)
+from .flat_firmware_repairs import (
+    FLAT_FIRMWARE_TRANSLATION_KEY,
+    async_clear_flat_firmware,
+    async_raise_flat_firmware,
+)
 from .frontend import (
     PANEL_FRONTEND_DIR as PANEL_FRONTEND_DIR,
     PANEL_URL as PANEL_URL,
-    _async_ensure_lovelace_resource as _async_ensure_lovelace_resource,
     async_apply_panel_registration as async_apply_panel_registration,
+    async_drop_orphaned_favorites,
+    async_forget_favorites_of,
     async_load_panel_settings as async_load_panel_settings,
-    async_save_panel_settings as async_save_panel_settings,
+    async_register_frontend_assets as async_register_frontend_assets,
+    async_update_panel_settings as async_update_panel_settings,
 )
-from .graph_horizon import GraphHorizonManager
+from .graph_horizon import GraphHorizonManager, async_forget_graph_horizons
 from .hardware_guard import (
     HARDWARE_UNREAD,
     HardwareRead,
@@ -117,10 +149,12 @@ from .hardware_repairs import (
     async_raise_unvalidated_hardware,
 )
 from .history_export import async_register_history_export
+from .http_client import async_get_http_client
 from .leaf_repairs import async_clear_leaf_name_mismatch, async_raise_leaf_name_mismatch
 from .migrations import CURRENT_CONFIG_VERSION, async_migrate_entry  # noqa: F401
 from .notices import async_forget, async_restore
 from .options import SNAPSHOT_UPDATE_INTERVAL
+from .package_rating_manager import async_forget_package_ratings
 from .pv_binding import async_forget_pv_binding, async_resolve_pv_binding
 
 # Re-exported: the types themselves live in a leaf module (see `runtime.py`), but
@@ -135,23 +169,25 @@ from .runtime import (
 from .schema_repairs import (
     async_clear_retired_new_entity_notices,
     async_clear_retired_upgrade_notice,
-    async_clear_schema_issues,
 )
 from .services import (  # noqa: F401
     _async_register_credential_services,
     _async_register_favorites_services,
     _async_register_graph_horizon_services,
     _async_register_monitoring_services,
+    _async_register_package_rating_services,
     _async_register_services,
+    _build_clear_circuit_package_ratings_schema,
     _build_clear_circuit_threshold_schema,
     _build_clear_mains_threshold_schema,
+    _build_set_circuit_package_ratings_schema,
     _build_set_circuit_threshold_schema,
     _build_set_global_monitoring_schema,
     _build_set_mains_threshold_schema,
     rotation_in_progress,
 )
 from .timeline import SAMPLE_INTERVAL_S
-from .util import snapshot_to_device_info
+from .util import circuit_id_of_device, snapshot_to_device_info
 from .websocket import async_register_commands
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -176,47 +212,25 @@ PLATFORMS: list[Platform] = [
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclass(slots=True)
-class _DeferredReload:
-    """A reload waiting for Home Assistant to start; see `_defer_reload_until_started`."""
-
-    cancel: CALLBACK_TYPE | None = None
-    """Unsubscribes the wait; None until `async_at_started` has answered."""
-
-
-_DEFERRED_RELOADS: HassKey[dict[str, _DeferredReload]] = HassKey(f"{DOMAIN}_deferred_reloads")
-"""Per entry, the reload waiting for Home Assistant to start; see `update_listener`."""
-
-
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Span Panel integration (domain-level, called once)."""
+    # Before the services and any entry, everything that reads favorites; the
+    # device registry is loaded by now. See `async_drop_orphaned_favorites`.
+    await async_drop_orphaned_favorites(hass)
+
     _async_register_services(hass)
     _async_register_monitoring_services(hass)
     _async_register_graph_horizon_services(hass)
+    _async_register_package_rating_services(hass)
     _async_register_favorites_services(hass)
     _async_register_credential_services(hass)
     async_register_history_export(hass)
 
-    _async_restore_cloud_unique_ids(hass)
-
+    # The static path first: the sidebar panel's module is served from it.
+    await async_register_frontend_assets(hass)
     await async_apply_panel_registration(hass)
 
     return True
-
-
-@callback
-def _async_restore_cloud_unique_ids(hass: HomeAssistant) -> None:
-    """Give a cloud entry back the bare serial as its unique id.
-
-    One build prefixed it with `cloud:`. Everything that finds a panel by its
-    entry's unique id (the house view, the feed check) expects the serial.
-    """
-    prefix = "cloud:"
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.unique_id and entry.unique_id.startswith(prefix):
-            hass.config_entries.async_update_entry(
-                entry, unique_id=entry.unique_id.removeprefix(prefix)
-            )
 
 
 async def _async_pinned_ca(
@@ -325,7 +339,8 @@ async def _async_pinned_ca(
     data = dict(entry.data)
     data[CONF_PANEL_CA_PEM] = ca_pem
     data.pop(PANEL_CA_PENDING, None)
-    hass.config_entries.async_update_entry(entry, data=data)
+    # Applied by the setup that pins it, which connects over this CA next.
+    async_update_entry_data_applied(hass, entry, data)
     _LOGGER.warning(
         "Pinned the CA advertised by SPAN panel %s: SHA-256 %s. Nothing has confirmed "
         "this certificate — compare it against another install or the panel itself if "
@@ -364,6 +379,86 @@ def _async_enforce_hardware_verdict(
         translation_key=refused.translation_key,
         translation_placeholders=refused.translation_placeholders,
     )
+
+
+@callback
+def _async_refuse_flat_firmware(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry
+) -> ConfigEntryNotReady:
+    """Raise the flat-firmware Repair, and answer the not-ready setup raises with it.
+
+    Not-ready rather than terminal, unlike refused hardware: the remedy is a
+    firmware update on the panel, and the retry is what notices it, clearing the
+    Repair as it sets up. Returned rather than raised, so each place that finds
+    a flat panel raises it itself, chained to the error it caught where it has one.
+    """
+    async_raise_flat_firmware(hass, entry)
+    return ConfigEntryNotReady(
+        translation_domain=DOMAIN,
+        translation_key=FLAT_FIRMWARE_TRANSLATION_KEY,
+        translation_placeholders={"panel": entry.title},
+    )
+
+
+async def _async_enforce_schema_read(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry, host: str, transport: PanelRestTransport
+) -> SchemaRead:
+    """Read the panel's schema, refuse a flat one, and clear a standing refusal on parent/child.
+
+    Over the entry's own transport, as the hardware read is. A read that cannot
+    be had says nothing about the firmware, so it neither refuses nor clears,
+    and is answered for the connect to settle.
+    """
+    schema = await async_read_schema(
+        host,
+        port=transport.port,
+        httpx_client=async_get_http_client(hass),
+        ssl_context=transport.ssl_context,
+    )
+    if schema == "flat":
+        raise _async_refuse_flat_firmware(hass, entry)
+    if schema == "parent_child":
+        async_clear_flat_firmware(hass, entry)
+    return schema
+
+
+async def _async_connect_unless_flat(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry, client: SpanMqttClient
+) -> None:
+    """Connect the client, refusing a panel the library has no usable flat adapter for.
+
+    The backstop for a schema read that could not be had. Missing means the
+    schema-0 package is gone, and incompatible that a leftover one no longer
+    matches the library's adapter contract; either, for `schema_0`, is a flat
+    panel. Only these two are caught, and setup catches neither, so either for
+    any other key leaves setup exactly as it always has, and every other error
+    reaches setup's own handlers unchanged.
+    """
+    try:
+        await client.connect()
+    except (SpanPanelAdapterMissingError, SpanPanelAdapterIncompatibleError) as err:
+        if not is_flat_adapter_error(err):
+            raise
+        await client.close()
+        raise _async_refuse_flat_firmware(hass, entry) from err
+
+
+async def _async_enforce_connected_schema(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry, client: SpanMqttClient, schema: SchemaRead
+) -> None:
+    """Refuse a panel a leftover flat adapter parsed, or clear a refusal an unread read left up.
+
+    The other backstop. A schema-0 package left by an older install still
+    parses a flat panel, and is no reason to load one this release refuses; no
+    coordinator exists yet to close the client, so this does. Any other adapter
+    means the panel is not flat, which is what a read that could not be had
+    left unsettled.
+    """
+    if client.schema_major == FLAT_ADAPTER_KEY:
+        await client.close()
+        raise _async_refuse_flat_firmware(hass, entry)
+    if schema == "unread":
+        async_clear_flat_firmware(hass, entry)
 
 
 async def _async_rest_tls_verdict(
@@ -500,13 +595,18 @@ async def _async_setup_cloud(
 
     coordinator = SpanPanelCoordinator(hass, client, entry)  # type: ignore[arg-type]
     try:
+        # As the local branch does after its first refresh, less the device-id
+        # migration: the cloud's circuit ids are its own and never change form.
         await coordinator.async_config_entry_first_refresh()
+        await coordinator.package_rating_manager.async_load()
+        coordinator.package_rating_manager.begin(coordinator.data, client.field_metadata)
         await coordinator.async_setup_streaming()
 
-        if entry.options.get(
-            ENABLE_CURRENT_MONITORING, False
-        ) or await CurrentMonitor.async_is_enabled(hass, entry):
-            monitor = CurrentMonitor(hass, entry)
+        await async_adopt_legacy_enable_option(hass, entry)
+        if await CurrentMonitor.async_is_enabled(hass, entry):
+            monitor = CurrentMonitor(
+                hass, entry, coordinator.package_rating_manager, coordinator.data
+            )
             await monitor.async_start()
             coordinator.current_monitor = monitor
 
@@ -519,8 +619,71 @@ async def _async_setup_cloud(
     return coordinator, control_policy, control_lock
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> bool:  # noqa: C901 -- one branch per transport
-    """Set up Span Panel from a config entry."""
+def _leaf_name_mismatch_reporter(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry
+) -> Callable[[LeafNameMismatch], None]:
+    """Return the client callback that raises the name-mismatch Repair.
+
+    The callback raises nothing once the entry has been removed: the client
+    can outlive it (`entry_removed`).
+    """
+
+    @callback
+    def _on_leaf_name_mismatch(mismatch: LeafNameMismatch) -> None:
+        if entry_removed(hass, entry):
+            return
+        async_raise_leaf_name_mismatch(hass, entry, mismatch)
+
+    return _on_leaf_name_mismatch
+
+
+def _fatal_transport_error_reporter(
+    hass: HomeAssistant, entry: SpanPanelConfigEntry
+) -> Callable[[SpanPanelError], None]:
+    """Return the client callback that raises the CA-changed Repair for a transport that stopped.
+
+    The callback raises nothing once the entry has been removed: the client
+    can outlive it (`entry_removed`).
+    """
+
+    @callback
+    def _on_fatal_transport_error(error: SpanPanelError) -> None:
+        if entry_removed(hass, entry):
+            return
+        if isinstance(error, SpanPanelCAChangedError):
+            async_raise_ca_changed(
+                hass, entry, error.expected_fingerprint, error.observed_fingerprint
+            )
+
+    return _on_fatal_transport_error
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
+    """Set up Span Panel from a config entry.
+
+    This setup applies every reload asked for before it began, so it records
+    that first. The update listener is registered next, before anything reads
+    the entry: a write that lands while setup runs then asks for one more
+    reload instead of being left unapplied. Setup's own writes go through
+    `async_update_entry_data_applied` and `async_update_entry_title_applied` and
+    ask for nothing.
+
+    A setup that fails withdraws the rebuild its own coordinator asked for,
+    whatever it fails with, `CancelledError` included: Home Assistant counts a
+    cancellation the task did not ask for as a setup error. Requests for a
+    change made meanwhile stand, so the next setup begins straight away.
+    """
+    async_setup_began(hass, entry)
+    entry.async_on_unload(entry.add_update_listener(update_listener))
+    try:
+        await _async_setup_entry(hass, entry)
+    except BaseException:
+        async_setup_failed(hass, entry.entry_id)
+        raise
+
+
+async def _async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:  # noqa: C901 -- one branch per transport
+    """Set up Span Panel from a config entry; see `async_setup_entry`."""
     _LOGGER.debug("Setting up entry %s (version %s)", entry.entry_id, entry.version)
 
     # Register WebSocket commands once per HA instance
@@ -539,13 +702,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             "Please reauthenticate with your panel passphrase or proximity."
         )
 
-    # Before the coordinator, because the coordinator can raise a notice as soon
-    # as it starts streaming -- a panel that upgraded its firmware while Home
-    # Assistant was down announces itself on the first snapshot. Restoring after
-    # that would overwrite the record with a view that never saw it.
+    # Before the coordinator, because `package_rating_manager` can raise a notice
+    # on the first snapshot -- a panel that changed while Home Assistant was down
+    # in a way that removes a rating copied from the SPAN app announces it then --
+    # and asks whether the last run's notice still stands before adding to it.
+    # Restoring after that would overwrite the record with a view that never saw it.
     await async_restore(hass, entry)
 
     coordinator: SpanPanelCoordinator | None = None
+    platforms_forwarded = False
 
     try:
         # --- v2 MQTT entries ---
@@ -616,6 +781,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             # which model the panel is.
             hardware_version = await async_read_hardware_version(hass, host, transport)
 
+            # Before the client is built, so a panel on the flat schema is
+            # refused without its broker ever being dialled.
+            schema = await _async_enforce_schema_read(hass, entry, host, transport)
+
             broker_config = MqttClientConfig(
                 broker_host=host,
                 username=config[CONF_EBUS_BROKER_USERNAME],
@@ -656,7 +825,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
                 # here would stand up a second connection pool for a flag that
                 # is inert on plaintext. The default client is the one every
                 # other integration already shares.
-                httpx_client=get_async_client(hass),
+                httpx_client=async_get_http_client(hass),
             )
 
             # Before `connect()`, unlike every other subscription here, because
@@ -667,14 +836,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             # the retry builds a new client -- so every attempt would fire the
             # signal into a client with no subscriber and the user would keep
             # getting the log line and nothing else.
-            @callback
-            def _on_leaf_name_mismatch(mismatch: LeafNameMismatch) -> None:
-                async_raise_leaf_name_mismatch(hass, entry, mismatch)
-
-            entry.async_on_unload(client.register_leaf_mismatch_callback(_on_leaf_name_mismatch))
+            entry.async_on_unload(
+                client.register_leaf_mismatch_callback(_leaf_name_mismatch_reporter(hass, entry))
+            )
 
             try:
-                await client.connect()
+                # Its flat refusal is a `ConfigEntryNotReady`, which none of the
+                # handlers below catches, so it leaves setup as it was raised.
+                await _async_connect_unless_flat(hass, entry, client)
             except SpanPanelCAChangedError as err:
                 # Terminal on purpose, and `ConfigEntryError` rather than
                 # `ConfigEntryNotReady` for the same reason the library refuses
@@ -773,28 +942,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             async_clear_rest_tls_untrusted(hass, entry)
             async_clear_ca_unusable(hass, entry)
 
+            # After the clears above, which stand whichever adapter the connect
+            # reached: the handshake did succeed under the pin.
+            await _async_enforce_connected_schema(hass, entry, client, schema)
+
             # The other half of the same condition: the reconnect loop runs
             # fire-and-forget, so a CA that changes mid-session cannot surface as
             # an exception on anybody's call stack. The library gives it a
             # channel of its own precisely so a consumer can act on it.
-            @callback
-            def _on_fatal_transport_error(error: SpanPanelError) -> None:
-                if isinstance(error, SpanPanelCAChangedError):
-                    async_raise_ca_changed(
-                        hass, entry, error.expected_fingerprint, error.observed_fingerprint
-                    )
-
-            entry.async_on_unload(client.register_fatal_error_callback(_on_fatal_transport_error))
+            entry.async_on_unload(
+                client.register_fatal_error_callback(_fatal_transport_error_reporter(hass, entry))
+            )
 
             # One interceptor, installed before the coordinator starts streaming
             # so no control command can reach the panel ungated — including one
             # issued during the first refresh.
             control_policy = ControlPolicy.from_options(entry.options)
-            # Armed for as long as the feature is on, from the moment the
-            # interceptor has a lock to consult rather than from the moment the
-            # switch is added — the first refresh and the whole platform
-            # forward happen in between. `SpanPanelControlLockSwitch` reopens it
-            # if that is what the previous run left behind.
+            # Armed whenever the lock switch exists (`lock_enabled`), from the
+            # moment the interceptor has a lock to consult rather than from the
+            # moment the switch is added — the first refresh and the whole
+            # platform forward happen in between. `SpanPanelControlLockSwitch`
+            # reopens it if that is what the previous run left behind. Under
+            # `disabled` there is no switch, and the gate refuses every command
+            # before it consults the lock.
             control_lock = ControlLock(armed=control_policy.lock_enabled)
             client.set_control_interceptor(ControlGate(hass, entry, control_policy, control_lock))
             entry.async_on_unload(lambda: client.set_control_interceptor(None))
@@ -813,12 +983,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             # dispatch and closes the client -- before the error leaves setup.
             _async_enforce_hardware_verdict(hass, entry, hardware_version, coordinator.data.model)
 
+            # A panel whose firmware gave its circuits new device ids keeps
+            # everything this entry holds under the old ones: re-keyed here, from
+            # the first snapshot, before anything below loads, reconciles or
+            # registers circuit state. The notices it re-keys are the live view
+            # restored above.
+            await async_migrate_device_ids(hass, entry, coordinator.data)
+
+            # After the migration, which re-keys the store on disk, so the manager
+            # never holds an old key. Nothing judges a package before `begin`:
+            # the first refresh's reconcile waits for it, and the current monitor
+            # does not exist yet.
+            await coordinator.package_rating_manager.async_load()
+
+            # What this session is keyed by. A snapshot that later names these
+            # circuits by new ids -- the panel updating while this runs -- or
+            # brings circuits this setup lacked whose old ids the entry still
+            # holds reloads the entry, whose setup then migrates, rather than
+            # being published.
+            coordinator.arm_device_id_guard(
+                coordinator.data,
+                entry_holds_old_ids(hass, entry.entry_id, coordinator.data.serial_number),
+            )
+
+            # The first reconcile deletes every package whose circuit id the
+            # snapshot lacks, which the migration above has already re-keyed. It
+            # also needs the notices restored above.
+            coordinator.package_rating_manager.begin(coordinator.data, client.field_metadata)
+
             await coordinator.async_setup_streaming()
 
-            if entry.options.get(
-                ENABLE_CURRENT_MONITORING, False
-            ) or await CurrentMonitor.async_is_enabled(hass, entry):
-                monitor = CurrentMonitor(hass, entry)
+            await async_adopt_legacy_enable_option(hass, entry)
+            if await CurrentMonitor.async_is_enabled(hass, entry):
+                # Held, not judged: the first judgement, and any alert it raises,
+                # is the next update's.
+                monitor = CurrentMonitor(
+                    hass, entry, coordinator.package_rating_manager, coordinator.data
+                )
                 await monitor.async_start()
                 coordinator.current_monitor = monitor
 
@@ -836,7 +1037,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
 
         # --- Common setup for all transport modes ---
 
-        entry.async_on_unload(entry.add_update_listener(update_listener))
         _async_follow_account_names(hass, entry, coordinator)
 
         snapshot: SpanPanelSnapshot = coordinator.data
@@ -858,9 +1058,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             smart_device_name = f"{base_name} {counter}"
             counter += 1
 
-        # Update config entry title if it's currently the serial number
+        # Update config entry title if it's currently the serial number. Applied by
+        # this setup, whose platforms read the title only after this line.
         if entry.title == serial_number:
-            hass.config_entries.async_update_entry(entry, title=smart_device_name)
+            async_update_entry_title_applied(hass, entry, smart_device_name)
 
         # Before the platforms: which inverter the Solar card's PV entities read,
         # recorded once. Nothing is re-keyed. See `pv_binding`.
@@ -889,7 +1090,54 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
             hass, entry.entry_id, snapshot, panel_device_id=entry.runtime_data.panel_device_id
         )
 
+        # Before the forward, so the platforms add every circuit entity onto its
+        # circuit's own device: an install from before circuits had devices still
+        # has them on the panel's. A later setup converts only the entities it is
+        # the first to build, such as controls switched on since.
+        conversion = async_convert_circuit_entities(
+            hass, entry, snapshot, entry.runtime_data.panel_device_id
+        )
+
+        # Read before the forward, so a breaker switch the platforms add can be
+        # told from one that was already registered.
+        breaker_switches_before = async_registered_breaker_switches(hass, entry, snapshot)
+
+        # A circuit entity's id base depends on its device's name and on its own
+        # id, and neither a rename of that device in Home Assistant nor an edit
+        # to the id builds an entity again: Core changes an edited id in place
+        # and writes no base. So the listener that keeps the bases current is in
+        # place before the forward adds the first entity. Core stops it with the
+        # on-unload callbacks: an unload runs them once the platforms have
+        # removed the entities, and where setup fails after the forward, the
+        # handler below removes the entities before the error leaves setup and
+        # Core runs them. A setup cancelled part way never reaches that handler,
+        # which catches `Exception` only, so it takes nothing down. The listener
+        # reads what each circuit entity records only as an event arrives, and
+        # an entity the forward has yet to build writes its own base as it is
+        # added.
+        entry.async_on_unload(async_keep_circuit_id_bases_current(hass, entry))
+
+        # Set before the forward rather than after it: a forward that stops part
+        # way has set some platforms up, and unloading one this entry never set
+        # up costs a logged warning from Home Assistant and still counts as
+        # unloaded (`EntityComponent.async_unload_entry`).
+        platforms_forwarded = True
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+        # After the forward, so the names it lists as changed are the ones Home
+        # Assistant composes for the entities as the platforms left them.
+        async_raise_conversion_notice(hass, entry, conversion)
+
+        # After the forward too: only then is a new breaker switch certain to be
+        # in the registry, on its circuit's device, where it may have joined an
+        # area. The conversion's switches are checked here with the new ones.
+        async_raise_breaker_switch_area_notices(
+            hass,
+            entry,
+            snapshot,
+            registered_before=breaker_switches_before,
+            converted=conversion.breaker_switches_joining_areas,
+        )
 
         # After the forward, because it reports on what the platforms just built
         # -- and once, rather than from each platform's own call to `adoptable`.
@@ -917,77 +1165,135 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) ->
         async_clear_retired_upgrade_notice(hass, entry)
         await async_announce_new_entities(hass, entry)
     except Exception:
+        await _async_take_down_failed_setup(
+            hass, entry, coordinator, platforms_forwarded=platforms_forwarded
+        )
+        raise
+
+
+async def _async_take_down_failed_setup(
+    hass: HomeAssistant,
+    entry: SpanPanelConfigEntry,
+    coordinator: SpanPanelCoordinator | None,
+    *,
+    platforms_forwarded: bool,
+) -> None:
+    """Take down what a setup that is about to fail brought up, entities first.
+
+    Home Assistant takes down nothing of a failed setup but the entry's
+    on-unload callbacks: the entry is not loaded, so neither an unload nor a
+    reload calls `async_unload_entry` (`ConfigEntry.async_unload`). Platforms
+    this setup forwarded would stay loaded, their entities outliving the entry
+    with nothing keeping their circuit id bases current once those callbacks
+    stop the listener, and the next setup's forward would find each platform
+    already set up. So they are unloaded here, before the error leaves setup
+    and the callbacks run, as `async_unload_entry` unloads them before
+    anything else. A platform that does not unload is logged and left as it
+    is: Core runs the callbacks whatever happened here, so its entities stay
+    live without the listener until Home Assistant restarts.
+
+    The coordinator is shut down after them, whether or not every platform
+    unloaded, which stops its refreshes, dispatch and the current monitor and
+    closes the client.
+    """
+    try:
+        if platforms_forwarded and not await hass.config_entries.async_unload_platforms(
+            entry, PLATFORMS
+        ):
+            _LOGGER.warning(
+                "%s did not set up, and not every platform it set up could be unloaded",
+                entry.title or "SPAN Panel",
+            )
+    finally:
         if coordinator is not None:
             await coordinator.async_shutdown()
-        raise
-    else:
-        return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
     """Unload a config entry.
 
     Unload the platforms first; only tear the coordinator down if that
-    succeeded. If a platform raises during unload, HA retries with the
-    coordinator still alive — shutting it down first would leave
-    entities pointing at a closed MQTT client.
+    succeeded. A platform that fails to unload raises out of here, and Home
+    Assistant leaves the entry in `failed_unload`, with whatever entities that
+    platform did not remove still in place until it restarts. The coordinator
+    stays up under them: shutting it down first would leave them pointing at a
+    closed MQTT client.
     """
     _LOGGER.debug("Unloading SPAN Panel integration")
 
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if not unload_ok:
-        return False
+    await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
 
+    # The coordinator's shutdown stops the current monitor too, and is the same
+    # one a failed setup's teardown runs.
     runtime_data = loaded_runtime_data(entry)
     if runtime_data is not None:
-        if runtime_data.coordinator.current_monitor is not None:
-            runtime_data.coordinator.current_monitor.async_stop()
         await runtime_data.coordinator.async_shutdown()
-
-    return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
     """Clean up what this entry left outside its own runtime data.
 
-    Core deletes neither issues nor their dismissals when a config entry is
-    removed, so a panel taken out of the system would otherwise leave its schema
-    notices behind forever. Scoped to this entry: another panel's issues share the
-    domain and must survive.
+    Its Repairs are Home Assistant's to delete. Each is linked to the entry, and
+    once this returns Home Assistant deletes every issue linked to it,
+    dismissals included. The ones this deletes are those an older release
+    raised before issues were linked, which Home Assistant never deletes; see
+    `async_clear_unlinked_issues`. Only this entry's: another panel's issues
+    share the domain and must survive.
 
-    The announcement record goes with them, and for a sharper reason: it outliving
+    The announcement record goes too, and for a sharper reason: it outliving
     the entry would mean re-adding the same panel announces none of the entities
     it recreates, because every one of them is already recorded as announced.
 
     The curation overlay goes for the same reason. Its keys are wire addresses
     rather than registry ids, so a store left behind is one the next entry for
     the same panel would load and apply, re-asserting metadata the user is no
-    longer here to have asked for.
+    longer here to have asked for. The copied package ratings go for that
+    reason too: they are keyed by wire circuit ids. So do the monitoring
+    settings and the graph horizons, and every other store named for this
+    entry: no other entry reads a file named for this one, so left behind it
+    is a file nothing owns.
+
+    The panel's favorites go as well, for the announcements' reason. They are
+    kept in the domain's settings file under the panel's device id, and
+    re-adding the same panel brings that id back: Home Assistant restores the
+    device, its id included, from the tombstone the removal leaves. The entry's
+    devices are still registered here, since Home Assistant clears them only
+    once this returns.
+
+    The pending reloads go first, before anything here can raise: Home Assistant
+    catches what this function raises, and a reload still waiting for the
+    removed entry would otherwise try it and warn.
     """
-    async_clear_schema_issues(hass, entry)
-    # The CA family too, for the same reason — and the two persistent ones most
-    # of all, since nothing else can ever clear an issue whose entry is gone:
-    # the fixable flow aborts with `entry_gone`, and the rest have no flow.
-    async_clear_ca_changed(hass, entry)
-    async_clear_ca_unusable(hass, entry)
-    async_clear_rest_tls_untrusted(hass, entry)
-    async_clear_leaf_name_mismatch(hass, entry)
-    async_clear_unvalidated_hardware(hass, entry)
+    async_forget_reloads(hass, entry.entry_id)
+    async_clear_unlinked_issues(hass, entry)
     await async_forget_announcements(hass, entry)
     await async_forget_curation(hass, entry)
     await async_forget_pv_binding(hass, entry)
+    await async_forget_package_ratings(hass, entry)
+    await async_forget_monitoring(hass, entry)
+    await async_forget_graph_horizons(hass, entry)
     await async_forget(hass, entry)
+    await async_forget_favorites_of(
+        hass,
+        {
+            device.id
+            for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+        },
+    )
 
 
 async def async_remove_config_entry_device(
     hass: HomeAssistant,
     config_entry: SpanPanelConfigEntry,
-    device_entry: dr.DeviceEntry,
+    device_entry: dr.AnyDeviceEntry,
 ) -> bool:
-    """Allow manual removal of a device (e.g., stale EVSE sub-device).
+    """Allow manual removal of a device the panel no longer has.
 
-    The main panel device cannot be removed — only sub-devices (like EVSE
-    chargers) that are no longer present can be removed by the user.
+    The main panel device cannot be removed, and neither can the device of a
+    circuit the panel still publishes: its entities would go with it, and the
+    next reload would register both again. What the user may remove is what
+    has gone from the panel: a stale sub-device, such as a charger, and the
+    device of a circuit the panel no longer publishes.
     """
     runtime_data = loaded_runtime_data(config_entry)
     if runtime_data is None:
@@ -995,6 +1301,11 @@ async def async_remove_config_entry_device(
 
     coordinator = runtime_data.coordinator
     snapshot = coordinator.data
+
+    # A child device is a circuit's own device, which stays while its circuit does.
+    if isinstance(device_entry, dr.ChildDeviceEntry):
+        circuit_id = circuit_id_of_device(snapshot.serial_number, device_entry)
+        return circuit_id is None or circuit_id not in snapshot.circuits
 
     # Identify the main panel device identifier
     panel_identifier = snapshot.serial_number
@@ -1024,75 +1335,15 @@ def _async_follow_account_names(
 
 
 async def update_listener(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
-    """Reload the entry after an update: now, or once Home Assistant has started.
+    """Ask for a reload when the entry changed in what setup reads.
 
-    While Home Assistant is starting the reload waits for it to finish rather
-    than being dropped. Dropped, it left the entry running on options it was
-    never set up with until the next restart -- a change to energy dip
-    compensation, for one, reached the sensors, which re-read it on every
-    update, but not the offsets only a reload restores or discards.
+    Every change to the entry's data, options, title or unique ID is applied by
+    a reload, which the naming rules rely on: the panel device's name comes
+    from the entry. The reload itself starts later, once Home Assistant has
+    started and after the write that called this has returned. See
+    `entry_reloads`.
     """
-    _LOGGER.debug("Configuration options changed for entry: %s", entry.entry_id)
-
-    if hass.state is not CoreState.running:
-        _defer_reload_until_started(hass, entry)
-        return
-
-    await _async_reload_after_update(hass, entry)
-
-
-@callback
-def _defer_reload_until_started(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
-    """Reload the entry once Home Assistant has started, once however many updates ask.
-
-    One-shot: the pending reload is forgotten when it runs, and cancelled with
-    the entry if it unloads first. The record is stored before `async_at_started`
-    is asked, and only its own job or canceller removes it, because that helper
-    runs the job at once when Home Assistant has already started: a record
-    stored afterwards would outlive its job and block every later deferral.
-    """
-    pending = hass.data.setdefault(_DEFERRED_RELOADS, {})
-    if entry.entry_id in pending:
-        return
-    deferred = _DeferredReload()
-    pending[entry.entry_id] = deferred
-
-    @callback
-    def _forget() -> bool:
-        """Remove this deferral's record if it is still the pending one."""
-        if pending.get(entry.entry_id) is not deferred:
-            return False
-        del pending[entry.entry_id]
-        return True
-
-    async def _reload_once_started(hass: HomeAssistant) -> None:
-        if _forget():
-            await _async_reload_after_update(hass, entry)
-
-    deferred.cancel = async_at_started(hass, _reload_once_started)
-
-    @callback
-    def _cancel() -> None:
-        if _forget() and deferred.cancel is not None:
-            deferred.cancel()
-
-    entry.async_on_unload(_cancel)
-
-
-async def _async_reload_after_update(hass: HomeAssistant, entry: SpanPanelConfigEntry) -> None:
-    """Reload the entry to apply an update, unless a credential rotation is applying it."""
-    try:
-        # `rotate_credentials` stored the new password and reloads it itself.
-        if rotation_in_progress(hass, entry.entry_id):
-            return
-
-        await hass.config_entries.async_reload(entry.entry_id)
-        _LOGGER.debug("Successfully reloaded SPAN Panel integration")
-
-    except asyncio.CancelledError:
-        raise
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.error("Failed to reload SPAN Panel integration: %s", err)
+    async_entry_changed(hass, entry)
 
 
 async def ensure_device_registered(
@@ -1128,6 +1379,8 @@ async def ensure_device_registered(
             device_registry.async_update_device(existing_device.id, name=device_name)
         return existing_device.id
 
-    device_info = snapshot_to_device_info(snapshot, device_name, host=host)
-    created = device_registry.async_get_or_create(config_entry_id=entry.entry_id, **device_info)
+    created = device_registry.async_get_or_create_from_info(
+        config_entry_id=entry.entry_id,
+        device_info=snapshot_to_device_info(snapshot, device_name, host=host),
+    )
     return created.id

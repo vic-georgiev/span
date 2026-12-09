@@ -26,7 +26,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from span_panel_api import LeafNameMismatch
 from span_panel_api.exceptions import SpanPanelConnectionError
 
@@ -346,6 +346,7 @@ async def test_a_successful_setup_clears_a_notice_left_from_a_previous_run(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
 
@@ -357,7 +358,7 @@ async def test_a_successful_setup_clears_a_notice_left_from_a_previous_run(
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert _issue(hass, entry) is None
 
@@ -373,6 +374,7 @@ async def test_unloading_the_entry_takes_the_subscription_with_it(
     client.register_leaf_mismatch_callback = MagicMock(return_value=unregister)
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = SpanPanelSnapshotFactory.create(serial_number="sp3-leaf-001")
 
@@ -384,7 +386,7 @@ async def test_unloading_the_entry_takes_the_subscription_with_it(
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     unregister.assert_not_called()
     await entry._async_process_on_unload(hass)

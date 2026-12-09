@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from custom_components.span_panel import (
     SpanPanelRuntimeData,
-    _defer_reload_until_started,
     async_remove_config_entry_device,
     async_unload_entry,
     ensure_device_registered,
@@ -17,13 +16,18 @@ from custom_components.span_panel import (
 )
 from custom_components.span_panel.const import DOMAIN
 from custom_components.span_panel.curation import CurationOverlay
+from custom_components.span_panel.entry_reloads import async_setup_began
+from custom_components.span_panel.util import snapshot_to_device_info
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, CoreState, HomeAssistant
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import device_registry as dr
 
 from .factories import SpanPanelSnapshotFactory, pv_binding_for
+from .helpers import register_panel_device
 
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 
 async def test_async_remove_config_entry_device_allows_removal_without_runtime_data(
@@ -44,9 +48,10 @@ async def test_async_remove_config_entry_device_rejects_main_panel_device(
     coordinator = MagicMock()
     coordinator.data = snapshot
     entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
     entry.runtime_data = SpanPanelRuntimeData(
         coordinator=coordinator,
-        panel_device_id="panel-device-id",
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
         curation=CurationOverlay.empty(),
         pv_binding=pv_binding_for(snapshot),
         setup_snapshot=snapshot,
@@ -65,9 +70,10 @@ async def test_async_remove_config_entry_device_allows_subdevice_removal(
     coordinator = MagicMock()
     coordinator.data = snapshot
     entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
     entry.runtime_data = SpanPanelRuntimeData(
         coordinator=coordinator,
-        panel_device_id="panel-device-id",
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
         curation=CurationOverlay.empty(),
         pv_binding=pv_binding_for(snapshot),
         setup_snapshot=snapshot,
@@ -78,13 +84,18 @@ async def test_async_remove_config_entry_device_allows_subdevice_removal(
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
 
-async def test_update_listener_reloads_running_entry(hass: HomeAssistant) -> None:
-    """Options updates should reload the entry once Home Assistant is running."""
+async def test_update_listener_asks_for_a_reload_that_starts_after_it_returns(
+    hass: HomeAssistant,
+) -> None:
+    """A change reloads the entry once Home Assistant is running, never inside the write."""
     entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
-    hass.state = CoreState.running
+    entry.add_to_hass(hass)
+    hass.set_state(CoreState.running)
 
     with patch.object(hass.config_entries, "async_reload", AsyncMock()) as mock_reload:
         await update_listener(hass, entry)
+        mock_reload.assert_not_awaited()
+        await hass.async_block_till_done()
 
     mock_reload.assert_awaited_once_with("entry-123")
 
@@ -142,40 +153,17 @@ async def test_each_entry_updated_while_starting_reloads_once_started(hass: Home
     assert sorted(call.args for call in mock_reload.await_args_list) == [("entry-first",), ("entry-second",)]
 
 
-async def test_a_deferral_made_while_running_reloads_now_and_leaves_nothing_pending(
+async def test_a_setup_that_begins_before_start_applies_the_deferred_reload(
     hass: HomeAssistant,
 ) -> None:
-    """`async_at_started` runs the job at once when started, before the helper has stored anything.
-
-    Unreachable through `update_listener`, whose guard is the same predicate; pinned so
-    the bookkeeping cannot leave a stale handle that blocks every later deferral.
-    """
-    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
-    entry.add_to_hass(hass)
-    hass.set_state(CoreState.running)
-
-    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as mock_reload:
-        _defer_reload_until_started(hass, entry)
-        await hass.async_block_till_done()
-        assert mock_reload.await_count == 1
-
-        hass.set_state(CoreState.starting)
-        await update_listener(hass, entry)
-        hass.set_state(CoreState.running)
-        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
-        await hass.async_block_till_done()
-
-    assert mock_reload.await_count == 2
-
-
-async def test_unloading_before_start_cancels_the_deferred_reload(hass: HomeAssistant) -> None:
+    """Any setup satisfies the requests made before it began, so the deferred one finds nothing."""
     entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
     entry.add_to_hass(hass)
     hass.set_state(CoreState.starting)
 
     with patch.object(hass.config_entries, "async_reload", AsyncMock()) as mock_reload:
         await update_listener(hass, entry)
-        await entry._async_process_on_unload(hass)
+        async_setup_began(hass, entry)
         hass.set_state(CoreState.running)
         hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
         await hass.async_block_till_done()
@@ -184,7 +172,7 @@ async def test_unloading_before_start_cancels_the_deferred_reload(hass: HomeAssi
 
 
 async def test_an_update_after_the_deferred_reload_ran_defers_again(hass: HomeAssistant) -> None:
-    """The deferral is one-shot: once it has run, a later start-up update gets its own."""
+    """Once a reload has run, a later start-up update gets its own."""
     entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
     entry.add_to_hass(hass)
     hass.set_state(CoreState.starting)
@@ -204,38 +192,29 @@ async def test_an_update_after_the_deferred_reload_ran_defers_again(hass: HomeAs
     assert mock_reload.await_count == 2
 
 
-async def test_update_listener_propagates_cancelled_error(hass: HomeAssistant) -> None:
-    """Cancellation should not be swallowed by the update listener."""
-    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
-    hass.state = CoreState.running
-
-    with (
-        patch.object(
-            hass.config_entries,
-            "async_reload",
-            AsyncMock(side_effect=asyncio.CancelledError),
-        ),
-        pytest.raises(asyncio.CancelledError),
-    ):
-        await update_listener(hass, entry)
-
-
-async def test_update_listener_logs_unexpected_reload_failure(
+async def test_an_unexpected_reload_failure_is_logged_and_can_be_asked_for_again(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Unexpected reload errors should be logged for diagnosis."""
-    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123")
-    hass.state = CoreState.running
+    """An unexpected reload error is logged with its traceback, and the next change still reloads."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-123", title="Span Panel 1")
+    entry.add_to_hass(hass)
+    hass.set_state(CoreState.running)
     caplog.set_level("ERROR")
 
     with patch.object(
         hass.config_entries,
         "async_reload",
-        AsyncMock(side_effect=RuntimeError("reload boom")),
-    ):
+        AsyncMock(side_effect=[RuntimeError("reload boom"), True]),
+    ) as mock_reload:
         await update_listener(hass, entry)
+        await hass.async_block_till_done()
+        assert "Reloading Span Panel 1 failed" in caplog.text
+        assert "reload boom" in caplog.text
 
-    assert "Failed to reload SPAN Panel integration: reload boom" in caplog.text
+        await update_listener(hass, entry)
+        await hass.async_block_till_done()
+
+    assert mock_reload.await_count == 2
 
 
 async def test_ensure_device_registered_renames_placeholder_device(
@@ -267,7 +246,7 @@ async def test_ensure_device_registered_renames_placeholder_device(
 async def test_ensure_device_registered_creates_missing_device(
     hass: HomeAssistant,
 ) -> None:
-    """A missing panel device should be created from the snapshot."""
+    """A missing panel device is created with every field of the snapshot's device info."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={CONF_HOST: "192.168.1.21"},
@@ -275,7 +254,14 @@ async def test_ensure_device_registered_creates_missing_device(
         unique_id="sp3-create-001",
     )
     entry.add_to_hass(hass)
-    snapshot = SpanPanelSnapshotFactory.create(serial_number="sp3-create-001")
+    # Every field the device info carries is published, so a field lost on the
+    # way to the registry reads None there and cannot match a None here.
+    snapshot = replace(
+        SpanPanelSnapshotFactory.create(serial_number="sp3-create-001"),
+        vendor_name="Example Vendor",
+        model="MAIN_32",
+        hardware_version="2.0",
+    )
     device_registry = dr.async_get(hass)
 
     await ensure_device_registered(hass, entry, snapshot, "SPAN Panel")
@@ -284,28 +270,105 @@ async def test_ensure_device_registered_creates_missing_device(
         (DOMAIN, "sp3-create-001"), entry.entry_id
     )
     assert created is not None
-    assert created.name == "SPAN Panel"
+    info = snapshot_to_device_info(snapshot, "SPAN Panel", host="192.168.1.21")
+    assert None not in info.as_dict().values()
+    assert {
+        "identifiers": created.identifiers,
+        "manufacturer": created.manufacturer,
+        "model": created.model,
+        "name": created.name,
+        "sw_version": created.sw_version,
+        "hw_version": created.hw_version,
+        "configuration_url": created.configuration_url,
+    } == info.as_dict()
+    assert info.name == "SPAN Panel"
+
+
+def _loaded_entry(hass: HomeAssistant) -> tuple[MockConfigEntry, MagicMock]:
+    """Add an entry whose runtime data holds a stand-in coordinator, and return both."""
+    coordinator = MagicMock()
+    coordinator.async_shutdown = AsyncMock()
+    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-789")
+    entry.add_to_hass(hass)
+    snapshot = SpanPanelSnapshotFactory.create()
+    entry.runtime_data = SpanPanelRuntimeData(
+        coordinator=coordinator,
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
+        curation=CurationOverlay.empty(),
+        pv_binding=pv_binding_for(snapshot),
+        setup_snapshot=snapshot,
+    )
+    return entry, coordinator
 
 
 async def test_async_unload_entry_shuts_down_runtime_data(
     hass: HomeAssistant,
 ) -> None:
-    """Unload should stop the coordinator before unloading platforms."""
-    coordinator = MagicMock()
-    coordinator.async_shutdown = AsyncMock()
-    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-789")
-    entry.runtime_data = SpanPanelRuntimeData(
-        coordinator=coordinator,
-        panel_device_id="panel-device-id",
-        curation=CurationOverlay.empty(),
-        pv_binding=pv_binding_for(SpanPanelSnapshotFactory.create()),
-        setup_snapshot=SpanPanelSnapshotFactory.create(),
-    )
+    """Unload shuts the coordinator down once the platforms have unloaded.
+
+    The coordinator's shutdown stops the current monitor with it, which
+    `test_shutdown_does_its_work_once_however_often_it_is_asked` holds; the
+    unload asks for nothing else.
+    """
+    entry, coordinator = _loaded_entry(hass)
 
     with patch.object(
         hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
     ) as mock_unload:
-        assert await async_unload_entry(hass, entry) is True
+        await async_unload_entry(hass, entry)
 
-    coordinator.async_shutdown.assert_awaited_once()
     mock_unload.assert_awaited_once()
+    coordinator.current_monitor.async_stop.assert_not_called()
+    coordinator.async_shutdown.assert_awaited_once()
+
+
+async def test_an_unload_whose_platforms_fail_raises_and_leaves_the_coordinator_running(
+    hass: HomeAssistant,
+) -> None:
+    """A platform that fails to unload raises Home Assistant's own error, and nothing is torn down.
+
+    Whatever entities the platform did not remove are still in place, so the
+    coordinator and the current monitor must stay up under them.
+    """
+    entry, coordinator = _loaded_entry(hass)
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)),
+        pytest.raises(ConfigEntryError) as raised,
+    ):
+        await async_unload_entry(hass, entry)
+
+    assert (raised.value.translation_domain, raised.value.translation_key) == (
+        HOMEASSISTANT_DOMAIN,
+        "unload_platforms_failed",
+    )
+    coordinator.current_monitor.async_stop.assert_not_called()
+    coordinator.async_shutdown.assert_not_awaited()
+
+
+async def test_home_assistant_reports_a_failed_platform_unload_in_its_own_words(
+    hass: HomeAssistant,
+) -> None:
+    """Home Assistant marks the entry failed to unload, with the reason the raise carries.
+
+    Through Home Assistant's own unload, so the translated reason the user sees
+    is shown to come from the error raised, not from a bare False it would
+    report generically. The runtime data stays, since only a successful unload
+    deletes it.
+    """
+    entry, coordinator = _loaded_entry(hass)
+    runtime_data = entry.runtime_data
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    with patch.object(
+        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)
+    ):
+        assert await hass.config_entries.async_unload(entry.entry_id) is False
+
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD
+    assert (entry.error_reason_translation_domain, entry.error_reason_translation_key) == (
+        HOMEASSISTANT_DOMAIN,
+        "unload_platforms_failed",
+    )
+    assert entry.runtime_data is runtime_data
+    coordinator.async_shutdown.assert_not_awaited()

@@ -34,6 +34,7 @@ what was announced, so the notice returns only when what it says changes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -75,8 +76,8 @@ class StandingNotice(TypedDict):
     """A notice the user has been shown and has not dismissed.
 
     The rendered text is stored, not the arguments that produced it. A notice can
-    outlive the state that raised it -- the schema upgrade that raised one is over
-    by the time it is re-raised -- so re-deriving the wording is not possible, and
+    outlive the state that raised it -- the event that raised one is over by the
+    time it is re-raised -- so re-deriving the wording is not possible, and
     a notice that changed its story between restarts would be worse than one that
     did not survive at all.
     """
@@ -139,18 +140,15 @@ async def async_restore(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     A reload keeps the live view it already had rather than re-reading the file,
     because memory is the fresher of the two and the gap between them is exactly
-    where the interesting case lives: a schema upgrade raises a notice and
-    schedules a reload in the same breath, so the setup that follows can easily
-    arrive before the delayed write has landed. Re-reading there would drop the
-    notice from the standing set while it sat on the user's screen, and it would
-    not come back after the next restart.
+    where it matters: a notice raised just before a reload can still be waiting
+    on its delayed write when the setup that follows arrives. Re-reading there
+    would drop the notice from the standing set while it sat on the user's
+    screen, and it would not come back after the next restart.
     """
     known = hass.data.setdefault(_DATA, {})
     notices = known.get(entry.entry_id)
     if notices is None:
-        store: Store[StoredNotices] = Store(
-            hass, _STORE_VERSION, f"{DOMAIN}.notices.{entry.entry_id}"
-        )
+        store = _store_for(hass, entry)
         stored = await store.async_load()
         notices = _Notices(
             store=store,
@@ -262,9 +260,9 @@ def async_raise(
 ) -> None:
     """Show a notice, and keep showing it until the user dismisses it.
 
-    A callback rather than a coroutine because the callers are: a schema-change
-    notice is raised from the MQTT client's own callback fan-out, which is not a
-    place that can await.
+    A callback rather than a coroutine because raising does no I/O of its own:
+    the notification is created in place and the write is queued, so a caller in
+    synchronous code can raise one without scheduling a task.
 
     Re-raising the same notice id replaces the text in place, which is what makes
     the restore above a no-op when it lands on a notice already on screen.
@@ -341,6 +339,59 @@ def async_raise_on_change(
 
 
 @callback
+def async_rekey_fingerprint(
+    hass: HomeAssistant, entry: ConfigEntry, notice_id: str, rekey: Callable[[str], str]
+) -> int:
+    """Rewrite what a notice was last raised with, where what it describes is now named differently.
+
+    For a fingerprint whose facts are keyed by an id the panel has since
+    changed, so that `async_raise_on_change` finds the same facts under their
+    new names and raises nothing: the device-id migration re-keys the overflow
+    notice's this way. `rekey` is the caller's, which owns the fingerprint's
+    grammar. Applied to the live view `async_restore` built, and persisted with
+    it; the standing message is left as it was raised. Returns 1 when the
+    fingerprint changed, 0 otherwise.
+    """
+    notices = hass.data.get(_DATA, {}).get(entry.entry_id)
+    fingerprint = notices.announced.get(notice_id) if notices is not None else None
+    if notices is None or fingerprint is None:
+        return 0
+    rekeyed = rekey(fingerprint)
+    if rekeyed == fingerprint:
+        return 0
+    notices.announced[notice_id] = rekeyed
+    _persist(notices)
+    return 1
+
+
+@callback
+def is_standing(hass: HomeAssistant, entry: ConfigEntry, notice_id: str) -> bool:
+    """Whether this entry's notice is on screen, raised and not yet dismissed.
+
+    For a caller that accumulates into a notice while it stands and starts afresh
+    once the user has dismissed it. False for an entry with no live view, which is
+    the same answer: nothing is on screen to add to.
+    """
+    notices = hass.data.get(_DATA, {}).get(entry.entry_id)
+    return notices is not None and notice_id in notices.standing
+
+
+@callback
+def async_withdraw(hass: HomeAssistant, entry: ConfigEntry, notice_id: str) -> None:
+    """Take a notice down because nothing it reported still holds.
+
+    For a caller whose notice lists what the user has not yet dealt with, when
+    the user deals with the last of it before reading the notice: left standing,
+    the notice would report what, as things stand, is no longer so.
+
+    Dismissing the notification is enough: `_on_change` observes the removal and
+    drops the standing record, as for a dismissal by the user, and leaves the
+    announcement record alone. Quiet when the notice is not on screen.
+    """
+    async_dismiss(hass, _notification_id(entry, notice_id))
+
+
+@callback
 def _on_change(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -409,13 +460,25 @@ async def async_forget(hass: HomeAssistant, entry: ConfigEntry) -> None:
     restore notices about an upgrade the new entry never saw. The notifications
     themselves have to go too: nothing else clears them, so a removed panel would
     leave the user reading about a device that is no longer in their system.
+
+    The record goes whether or not this session restored it. An entry removed
+    while disabled, or after a setup that failed before `async_restore`, has
+    no live view, but its file is still on disk, and no entry would ever read
+    it again. Its notifications were never raised this session, so there are
+    none to dismiss.
     """
     notices = hass.data.get(_DATA, {}).pop(entry.entry_id, None)
     if notices is None:
+        await _store_for(hass, entry).async_remove()
         return
     for notice_id in notices.standing:
         async_dismiss(hass, _notification_id(entry, notice_id))
     await notices.store.async_remove()
+
+
+def _store_for(hass: HomeAssistant, entry: ConfigEntry) -> Store[StoredNotices]:
+    """Return the store holding one entry's notices."""
+    return Store(hass, _STORE_VERSION, f"{DOMAIN}.notices.{entry.entry_id}")
 
 
 def read_translations(language: str, section: str) -> dict[str, str]:

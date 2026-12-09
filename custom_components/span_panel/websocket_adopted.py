@@ -33,7 +33,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-import voluptuous as vol
+import probatio as vol
 
 from .adoption import (
     adopted_curation_key,
@@ -56,8 +56,10 @@ from .curation import (
     record_as_dict,
     validate_record,
 )
+from .entry_reloads import async_request_reload
 from .extension import adoptable, extension_curation_key, resolve_platform
 from .runtime import SpanPanelRuntimeData, loaded_runtime_data
+from .util import device_display_name
 from .websocket_panel import resolve_panel_device
 
 if TYPE_CHECKING:
@@ -284,7 +286,9 @@ async def handle_adopted_curate(
             return
 
     await async_save_record(hass, entry, key, record)
-    hass.config_entries.async_schedule_reload(entry.entry_id)
+    # Asked for once the save is on disk, and started after this handler has
+    # replied, never inside it.
+    async_request_reload(hass, entry.entry_id)
     connection.send_result(
         msg["id"],
         {
@@ -454,7 +458,7 @@ def _device_label(card: dr.DeviceEntry | None, fallback: str) -> str:
     """
     if card is None:
         return fallback
-    return card.name_by_user or card.name or fallback
+    return device_display_name(card) or fallback
 
 
 def _resolve_panel_entry(
@@ -487,9 +491,4 @@ def _resolve_panel_entry(
         connection.send_error(msg["id"], "not_loaded", "SPAN Panel integration is not loaded")
         return None
 
-    snapshot = runtime_data.coordinator.data
-    if snapshot is None:
-        connection.send_error(msg["id"], "no_data", "SPAN Panel has not yet provided any data")
-        return None
-
-    return entry, runtime_data, snapshot
+    return entry, runtime_data, runtime_data.coordinator.data

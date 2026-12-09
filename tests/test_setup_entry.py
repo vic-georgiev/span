@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import timedelta
 import logging
 import ssl
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.config_entries import (
+    SETUP_RETRY_MAX_WAIT,
     ConfigEntryAuthFailed,
     ConfigEntryError,
     ConfigEntryNotReady,
@@ -15,13 +19,16 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
 from homeassistant.helpers.httpx_client import get_async_client
+from homeassistant.util import dt as dt_util
 import httpx
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 from span_panel_api import SpanPanelSnapshot, SpanPVSnapshot, V2StatusInfo
 from span_panel_api.exceptions import (
+    SpanPanelAdapterIncompatibleError,
+    SpanPanelAdapterMissingError,
     SpanPanelAPIError,
     SpanPanelAuthError,
     SpanPanelConnectionError,
@@ -32,7 +39,8 @@ from span_panel_api.exceptions import (
 
 from custom_components.span_panel import (
     SpanPanelRuntimeData,
-    async_remove_entry,
+    _async_take_down_failed_setup,
+    async_remove_config_entry_device,
     async_setup_entry,
 )
 from custom_components.span_panel.config_flow_validation import PanelRestTransport
@@ -46,7 +54,9 @@ from custom_components.span_panel.const import (
     DOMAIN,
 )
 from custom_components.span_panel.control_gate import ControlPolicy
+from custom_components.span_panel.coordinator import SpanPanelCoordinator
 from custom_components.span_panel.curation import CurationOverlay, CurationRecord
+from custom_components.span_panel.flat_firmware_repairs import async_raise_flat_firmware
 from custom_components.span_panel.id_builder import build_pv_inverter_unique_id
 from custom_components.span_panel.migrations import (
     CURRENT_CONFIG_MINOR_VERSION,
@@ -56,7 +66,13 @@ from custom_components.span_panel.options import CONTROL_LOCK_TIMEOUT
 from custom_components.span_panel.pv_binding import PvBinding
 from custom_components.span_panel.services import _ROTATIONS_IN_PROGRESS
 
-from .factories import SpanPanelSnapshotFactory, pv_binding_for
+from .conftest import FLAT_PANEL_SCHEMA, PARENT_CHILD_PANEL_SCHEMA
+from .factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory, pv_binding_for
+from .helpers import (
+    ensure_device_registered_stand_in,
+    register_circuit_device,
+    register_panel_device,
+)
 
 
 def _create_v2_entry(**data_overrides) -> MockConfigEntry:
@@ -91,6 +107,7 @@ async def test_async_setup_entry_v2_success_sets_runtime_data_and_title(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
 
@@ -105,20 +122,24 @@ async def test_async_setup_entry_v2_success_sets_runtime_data_and_title(
         ) as mock_coordinator_cls,
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ) as mock_ensure_device,
         patch.object(
             hass.config_entries, "async_forward_entry_setups", AsyncMock()
         ) as mock_forward,
         patch.object(hass.config_entries, "async_update_entry") as mock_update_entry,
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     # The panel's registry id is carried forward, not recomputed: every sub-device
     # links to it with `via_device_id`, and registration is the only place it is known.
     assert isinstance(entry.runtime_data, SpanPanelRuntimeData)
     assert entry.runtime_data.coordinator is coordinator
-    assert entry.runtime_data.panel_device_id == "panel-device-id"
+    panel_device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, snapshot.serial_number), entry.entry_id
+    )
+    assert panel_device is not None
+    assert entry.runtime_data.panel_device_id == panel_device.id
     # The control lock is one object per entry, shared with the gate, so it is
     # compared by identity elsewhere and never by value.
     assert entry.runtime_data.control_lock.armed is False
@@ -133,6 +154,7 @@ async def test_async_setup_entry_v2_success_sets_runtime_data_and_title(
     coordinator.async_setup_streaming.assert_awaited_once()
     mock_ensure_device.assert_awaited_once_with(hass, entry, snapshot, "SPAN Panel")
     mock_forward.assert_awaited_once()
+    # Written as applied by this setup, which asks for no reload of its own.
     mock_update_entry.assert_called_once_with(entry, title="SPAN Panel")
 
 
@@ -156,6 +178,7 @@ async def test_the_panel_client_is_given_home_assistants_shared_http_client(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = SpanPanelSnapshotFactory.create(serial_number="sp3-setup-001")
 
@@ -169,12 +192,12 @@ async def test_the_panel_client_is_given_home_assistants_shared_http_client(
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert mock_client_cls.call_args.kwargs["httpx_client"] is get_async_client(hass)
 
@@ -363,6 +386,7 @@ async def test_async_setup_entry_renames_to_unique_panel_title(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
 
@@ -382,7 +406,7 @@ async def test_async_setup_entry_renames_to_unique_panel_title(
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry") as mock_update_entry,
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert mock_update_entry.call_args_list[-1].kwargs["title"] == "SPAN Panel 2"
 
@@ -398,6 +422,7 @@ async def test_async_setup_entry_shutdowns_coordinator_on_forward_failure(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.async_shutdown = AsyncMock()
     coordinator.data = snapshot
@@ -427,6 +452,61 @@ async def test_async_setup_entry_shutdowns_coordinator_on_forward_failure(
     coordinator.async_shutdown.assert_awaited_once()
 
 
+async def test_a_failed_setup_shuts_the_coordinator_down_after_the_platforms_even_if_one_stays(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The teardown unloads the platforms, logs one that stays, and then shuts the coordinator down.
+
+    Home Assistant shuts the coordinator down too, among the entry's on-unload
+    callbacks, but only once the error has left setup. The teardown's own
+    shutdown comes first, after the platforms whatever became of them, so no
+    entity left by a platform that would not unload is driven by a
+    coordinator still refreshing.
+    """
+    entry = _create_v2_entry()
+    entry.add_to_hass(hass)
+    order: list[str] = []
+    coordinator = MagicMock()
+    coordinator.async_shutdown = AsyncMock(side_effect=lambda: order.append("shut down"))
+
+    async def unload_but_one(*_args: object) -> bool:
+        order.append("unloaded the platforms")
+        return False
+
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", unload_but_one),
+        caplog.at_level(logging.WARNING),
+    ):
+        await _async_take_down_failed_setup(hass, entry, coordinator, platforms_forwarded=True)
+
+    assert order == ["unloaded the platforms", "shut down"]
+    assert "not every platform it set up could be unloaded" in caplog.text
+
+
+async def test_a_failed_setup_stops_the_current_monitor_with_the_coordinator(
+    hass: HomeAssistant,
+) -> None:
+    """The monitor stops with the coordinator, on a failed setup as on an unload.
+
+    Its stop is part of the coordinator's shutdown, which the unload and the
+    failed setup's teardown share, so neither path can stop one without the
+    other.
+    """
+    entry = _create_v2_entry()
+    entry.add_to_hass(hass)
+    client = MagicMock()
+    client.stop_streaming = AsyncMock()
+    client.close = AsyncMock()
+    coordinator = SpanPanelCoordinator(hass, client, entry)
+    monitor = MagicMock()
+    coordinator.current_monitor = monitor
+
+    await _async_take_down_failed_setup(hass, entry, coordinator, platforms_forwarded=False)
+
+    monitor.async_stop.assert_called_once_with()
+    client.close.assert_awaited_once_with()
+
+
 async def test_setup_syncs_schema_repairs_after_the_platforms(
     hass: HomeAssistant,
 ) -> None:
@@ -445,6 +525,7 @@ async def test_setup_syncs_schema_repairs_after_the_platforms(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
 
@@ -465,14 +546,14 @@ async def test_setup_syncs_schema_repairs_after_the_platforms(
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(
             hass.config_entries, "async_forward_entry_setups", AsyncMock(side_effect=_forward)
         ),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert order == ["forward", "sync"]
 
@@ -495,6 +576,7 @@ async def test_setup_announces_additions_after_the_platforms(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
 
@@ -526,7 +608,7 @@ async def test_setup_announces_additions_after_the_platforms(
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(
             hass.config_entries, "async_forward_entry_setups", AsyncMock(side_effect=_forward)
@@ -537,7 +619,7 @@ async def test_setup_announces_additions_after_the_platforms(
             side_effect=_announce,
         ),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert order == ["forward", "sync", "announce"]
 
@@ -562,6 +644,7 @@ async def test_an_enabled_control_lock_is_armed_before_the_platforms_are_forward
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = SpanPanelSnapshotFactory.create(serial_number="sp3-setup-001")
 
@@ -573,12 +656,12 @@ async def test_an_enabled_control_lock_is_armed_before_the_platforms_are_forward
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert entry.runtime_data.control_lock.armed is True
 
@@ -635,6 +718,7 @@ async def test_setup_hands_the_platforms_the_overlay_that_was_on_disk(
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = SpanPanelSnapshotFactory.create(serial_number="sp3-setup-001")
     forwarded_overlay: list[CurationOverlay] = []
@@ -650,12 +734,12 @@ async def test_setup_hands_the_platforms_the_overlay_that_was_on_disk(
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", _capture),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
 
     assert forwarded_overlay[0].record_for("bess/battery-2/cell-voltage") == CurationRecord(
         device_class="voltage"
@@ -668,6 +752,7 @@ async def _forwarded_pv_binding(hass: HomeAssistant, entry: MockConfigEntry, sna
     client.connect = AsyncMock()
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = snapshot
     forwarded: list[PvBinding] = []
@@ -681,12 +766,12 @@ async def _forwarded_pv_binding(hass: HomeAssistant, entry: MockConfigEntry, sna
         patch("custom_components.span_panel.SpanPanelCoordinator", return_value=coordinator),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", _capture),
         patch.object(hass.config_entries, "async_update_entry"),
     ):
-        assert await async_setup_entry(hass, entry) is True
+        await async_setup_entry(hass, entry)
     (binding,) = forwarded
     return binding
 
@@ -796,27 +881,39 @@ def _panel_with_model(model: str | None) -> _PanelUnderSetup:
     client = MagicMock()
     client.connect = AsyncMock()
     client.close = AsyncMock()
+    # Stated rather than left to the mock, whose own attribute would differ from
+    # the flat key only by accident.
+    client.schema_major = "schema_1"
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.async_shutdown = AsyncMock()
     coordinator.data = replace(SpanPanelSnapshotFactory.create(serial_number="sp3-setup-001"), model=model)
     return _PanelUnderSetup(client=client, coordinator=coordinator, forward=AsyncMock())
 
 
-async def _set_up(hass: HomeAssistant, entry: MockConfigEntry, panel: _PanelUnderSetup) -> bool:
+@contextmanager
+def _stand_ins(hass: HomeAssistant, panel: _PanelUnderSetup) -> Iterator[MagicMock]:
+    """Put the panel's stand-ins where setup builds the real things, and yield the client class."""
     with (
         patch("custom_components.span_panel.async_register_commands"),
-        patch("custom_components.span_panel.SpanMqttClient", return_value=panel.client),
+        patch(
+            "custom_components.span_panel.SpanMqttClient", return_value=panel.client
+        ) as client_cls,
         patch("custom_components.span_panel.SpanPanelCoordinator", return_value=panel.coordinator),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", panel.forward),
-        patch.object(hass.config_entries, "async_update_entry"),
     ):
-        return await async_setup_entry(hass, entry)
+        yield client_cls
+
+
+async def _set_up(hass: HomeAssistant, entry: MockConfigEntry, panel: _PanelUnderSetup) -> None:
+    with _stand_ins(hass, panel), patch.object(hass.config_entries, "async_update_entry"):
+        await async_setup_entry(hass, entry)
 
 
 def _status(hardware_version: str | None) -> V2StatusInfo:
@@ -841,7 +938,7 @@ async def test_validated_hardware_proceeds(
     panel_status.return_value = _status(version)
     panel = _panel_with_model("MAIN_32")
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.forward.assert_awaited_once()
     assert _unvalidated_hardware_issue(hass) is None
@@ -881,7 +978,7 @@ async def test_a_status_that_cannot_be_read_proceeds(
     panel_status.side_effect = failure
     panel = _panel_with_model("OTHER_MODEL")
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.forward.assert_awaited_once()
     assert _unvalidated_hardware_issue(hass) is None
@@ -898,7 +995,7 @@ async def test_a_non_string_hardware_version_proceeds(
     )
     panel = _panel_with_model("OTHER_MODEL")
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.forward.assert_awaited_once()
     assert _unvalidated_hardware_issue(hass) is None
@@ -919,7 +1016,7 @@ async def test_a_status_without_hardware_version_proceeds(
         patch("custom_components.span_panel.async_raise_unvalidated_hardware") as raise_issue,
         patch("custom_components.span_panel.async_clear_unvalidated_hardware") as clear_issue,
     ):
-        assert await _set_up(hass, entry, panel) is True
+        await _set_up(hass, entry, panel)
 
     raise_issue.assert_not_called()
     clear_issue.assert_called_once_with(hass, entry)
@@ -934,7 +1031,7 @@ async def test_main_32_always_proceeds(hass: HomeAssistant, panel_status: AsyncM
     panel_status.return_value = _status(version)
     panel = _panel_with_model("MAIN_32")
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.coordinator.async_setup_streaming.assert_awaited_once()
     panel.forward.assert_awaited_once()
@@ -948,7 +1045,7 @@ async def test_unknown_with_no_model_proceeds(hass: HomeAssistant, panel_status:
     panel_status.return_value = _status("UNKNOWN")
     panel = _panel_with_model(None)
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.forward.assert_awaited_once()
     assert _unvalidated_hardware_issue(hass) is None
@@ -994,7 +1091,7 @@ async def test_a_validated_hardware_version_string_with_any_model_proceeds(
     panel_status.return_value = _status(version)
     panel = _panel_with_model("OTHER_MODEL")
 
-    assert await _set_up(hass, entry, panel) is True
+    await _set_up(hass, entry, panel)
 
     panel.forward.assert_awaited_once()
     assert _unvalidated_hardware_issue(hass) is None
@@ -1031,7 +1128,7 @@ async def test_a_later_successful_setup_clears_the_repair(hass: HomeAssistant, p
     assert _unvalidated_hardware_issue(hass) is not None
 
     panel_status.return_value = _status("2.0")
-    assert await _set_up(hass, entry, _panel_with_model("OTHER_MODEL")) is True
+    await _set_up(hass, entry, _panel_with_model("OTHER_MODEL"))
 
     assert _unvalidated_hardware_issue(hass) is None
 
@@ -1048,7 +1145,7 @@ async def test_an_unread_status_leaves_the_repair_up(
     assert _unvalidated_hardware_issue(hass) is not None
 
     panel_status.side_effect = TimeoutError()
-    assert await _set_up(hass, entry, _panel_with_model("OTHER_MODEL")) is True
+    await _set_up(hass, entry, _panel_with_model("OTHER_MODEL"))
 
     assert _unvalidated_hardware_issue(hass) is not None
 
@@ -1065,20 +1162,23 @@ async def test_unknown_is_read_whatever_its_spelling(
     entry.add_to_hass(hass)
     panel_status.return_value = _status(version)
 
-    assert await _set_up(hass, entry, _panel_with_model(None)) is True
+    await _set_up(hass, entry, _panel_with_model(None))
 
     assert _unvalidated_hardware_issue(hass) is None
 
 
 async def test_removing_the_entry_clears_the_repair(hass: HomeAssistant, panel_status: AsyncMock) -> None:
-    """Nothing else could clear it once the entry is gone."""
+    """The Repair is linked to its entry, so Home Assistant deletes it with the entry."""
     entry = _create_v2_entry()
     entry.add_to_hass(hass)
     panel_status.return_value = _status("9.9")
     with pytest.raises(ConfigEntryError):
         await _set_up(hass, entry, _panel_with_model("OTHER_MODEL"))
+    issue = _unvalidated_hardware_issue(hass)
+    assert issue is not None
+    assert issue.config_entry_id == entry.entry_id
 
-    await async_remove_entry(hass, entry)
+    assert await hass.config_entries.async_remove(entry.entry_id) == {"require_restart": False}
 
     assert _unvalidated_hardware_issue(hass) is None
 
@@ -1097,7 +1197,7 @@ async def test_the_status_is_read_before_connecting_over_the_entrys_rest_transpo
     panel.client.connect = AsyncMock(side_effect=lambda: order.append("connect"))
 
     with patch("custom_components.span_panel.panel_rest_transport", return_value=transport):
-        assert await _set_up(hass, entry, panel) is True
+        await _set_up(hass, entry, panel)
 
     panel_status.assert_awaited_once_with(
         "192.168.1.50",
@@ -1174,3 +1274,334 @@ class _ErrorRecords(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.messages.append(record.getMessage())
+
+
+# ---------------------------------------------------------------------------
+# Firmware that publishes the older flat eBus schema
+# ---------------------------------------------------------------------------
+
+FLAT_FIRMWARE_ISSUE = "flat_firmware_entry-setup"
+
+
+def _installed_entry() -> MockConfigEntry:
+    """Return an entry as an earlier setup left it: at the current version, and already titled.
+
+    So Home Assistant sets it up as it does at boot, with no migration first and
+    no rename after, whose update listener would reload it underneath the test.
+    """
+    return MockConfigEntry(
+        domain=DOMAIN,
+        data=dict(_create_v2_entry().data),
+        entry_id="entry-setup",
+        title="SPAN Panel",
+        unique_id="sp3-setup-001",
+        version=CURRENT_CONFIG_VERSION,
+        minor_version=CURRENT_CONFIG_MINOR_VERSION,
+    )
+
+
+async def _boot(hass: HomeAssistant, entry: MockConfigEntry, panel: _PanelUnderSetup) -> bool:
+    """Set the entry up through Home Assistant, which turns setup's outcome into its state."""
+    with _stand_ins(hass, panel):
+        return await hass.config_entries.async_setup(entry.entry_id)
+
+
+async def _let_the_retry_run(hass: HomeAssistant) -> None:
+    """Move past the longest wait Home Assistant schedules a retry for, and let the retry finish."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SETUP_RETRY_MAX_WAIT + 1))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+def _flat_firmware_issue(hass: HomeAssistant) -> ir.IssueEntry | None:
+    return ir.async_get(hass).async_get_issue(DOMAIN, FLAT_FIRMWARE_ISSUE)
+
+
+def _assert_refused_as_flat(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Retrying, with the reason worded as flat firmware, and the Repair up."""
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.error_reason_translation_domain == DOMAIN
+    assert entry.error_reason_translation_key == "panel_firmware_flat"
+    assert entry.error_reason_translation_placeholders == {"panel": "SPAN Panel"}
+    assert _flat_firmware_issue(hass) is not None
+
+
+async def test_setup_refuses_a_flat_panel_and_raises_the_repair(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """Retried rather than refused for good, with the Repair, and no client built.
+
+    The remedy is a firmware update on the panel, and the retry is what notices
+    it. Nothing dials the broker of a panel this release refuses.
+    """
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.return_value = FLAT_PANEL_SCHEMA
+    panel = _panel_with_model("MAIN_32")
+
+    with _stand_ins(hass, panel) as client_cls:
+        assert await hass.config_entries.async_setup(entry.entry_id) is False
+
+    _assert_refused_as_flat(hass, entry)
+    client_cls.assert_not_called()
+    issue = _flat_firmware_issue(hass)
+    assert issue is not None
+    assert issue.translation_key == "panel_firmware_flat"
+    assert issue.translation_placeholders == {"panel": "SPAN Panel"}
+    assert issue.severity is ir.IssueSeverity.ERROR
+    assert issue.is_fixable is False
+    assert issue.is_persistent is False
+
+
+async def test_a_refused_panel_recovers_on_its_own(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """After a firmware update, Home Assistant's own retry sets the panel up and clears the Repair.
+
+    Nobody has to reload it: the panel reconnects on its own, as the Repair says.
+    """
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.return_value = FLAT_PANEL_SCHEMA
+    panel = _panel_with_model("MAIN_32")
+
+    with _stand_ins(hass, panel) as client_cls:
+        assert await hass.config_entries.async_setup(entry.entry_id) is False
+        _assert_refused_as_flat(hass, entry)
+
+        panel_schema.return_value = PARENT_CHILD_PANEL_SCHEMA
+        await _let_the_retry_run(hass)
+
+    assert entry.state is ConfigEntryState.LOADED
+    client_cls.assert_called_once()
+    panel.forward.assert_awaited_once()
+    assert _flat_firmware_issue(hass) is None
+
+
+async def test_an_unread_schema_then_a_parent_child_connection_clears_a_standing_repair(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """A parent/child adapter settles what the read could not: the panel is not flat."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    async_raise_flat_firmware(hass, entry)
+    panel_schema.side_effect = TimeoutError()
+
+    assert await _boot(hass, entry, _panel_with_model("MAIN_32")) is True
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert _flat_firmware_issue(hass) is None
+
+
+async def test_an_unread_schema_leaves_a_standing_repair_until_connect(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """A failed read says nothing about the firmware, and nor does a connect that fails after it.
+
+    The panel retries as any unreachable panel does, under the connection's own
+    reason rather than the flat one.
+    """
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    async_raise_flat_firmware(hass, entry)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+    panel.client.connect.side_effect = SpanPanelConnectionError(
+        "Cannot reach panel at 192.168.1.50"
+    )
+
+    assert await _boot(hass, entry, panel) is False
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.error_reason_translation_key is None
+    assert entry.reason is not None
+    assert entry.reason.startswith("SPAN panel is not ready yet")
+    assert _flat_firmware_issue(hass) is not None
+
+
+async def test_an_unread_schema_never_refuses(hass: HomeAssistant, panel_schema: AsyncMock) -> None:
+    """A healthy panel whose schema read times out at boot sets up as it always has."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+
+    assert await _boot(hass, entry, panel) is True
+
+    assert entry.state is ConfigEntryState.LOADED
+    panel.client.connect.assert_awaited_once()
+    panel.forward.assert_awaited_once()
+    assert _flat_firmware_issue(hass) is None
+
+
+async def test_backstop_refuses_on_a_missing_flat_adapter(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """With the schema-0 package gone, the library refusing to parse the panel says it is flat."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+    panel.client.connect.side_effect = SpanPanelAdapterMissingError(
+        needed="schema_0", reason="data-model-version absent (flat schema)", available=["schema_1"]
+    )
+
+    assert await _boot(hass, entry, panel) is False
+
+    _assert_refused_as_flat(hass, entry)
+    panel.client.close.assert_awaited_once()
+
+
+async def test_backstop_refuses_on_an_incompatible_flat_adapter(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """A leftover schema-0 package the library has outgrown is flat too: retried, not an error."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+    panel.client.connect.side_effect = SpanPanelAdapterIncompatibleError(
+        needed="schema_0",
+        reason="data-model-version absent (flat schema)",
+        defect="it was built against an older adapter contract.",
+    )
+
+    assert await _boot(hass, entry, panel) is False
+
+    _assert_refused_as_flat(hass, entry)
+    panel.client.close.assert_awaited_once()
+
+
+async def test_backstop_refuses_a_leftover_flat_adapter(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """A schema-0 package an older install left behind parses the panel, which is refused anyway.
+
+    Setup closes the client itself, since no coordinator exists yet to do it, and
+    refuses before the first refresh, so nothing reads what that adapter made.
+    """
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+    panel.client.schema_major = "schema_0"
+
+    assert await _boot(hass, entry, panel) is False
+
+    _assert_refused_as_flat(hass, entry)
+    panel.client.close.assert_awaited_once()
+    panel.coordinator.async_config_entry_first_refresh.assert_not_awaited()
+    panel.forward.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SpanPanelAdapterMissingError(
+            needed="schema_2", reason="data-model-version='2.0'", available=["schema_1"]
+        ),
+        SpanPanelAdapterIncompatibleError(
+            needed="schema_2",
+            reason="data-model-version='2.0'",
+            defect="it was built against a newer adapter contract.",
+        ),
+    ],
+    ids=["missing", "incompatible"],
+)
+async def test_an_adapter_error_for_another_schema_is_not_flat(
+    hass: HomeAssistant, panel_schema: AsyncMock, error: Exception
+) -> None:
+    """Left as it always was, a setup error, and never taken for flat firmware."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.side_effect = TimeoutError()
+    panel = _panel_with_model("MAIN_32")
+    panel.client.connect.side_effect = error
+
+    assert await _boot(hass, entry, panel) is False
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert _flat_firmware_issue(hass) is None
+
+
+async def test_the_schema_is_read_before_the_client_is_built_over_the_entrys_rest_transport(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """The entry's own port and anchor, the shared client, and before any client exists.
+
+    A pinned entry read without its context would send plaintext to its HTTPS
+    port and answer unread on every boot, which skips the check unseen.
+    """
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    anchor = MagicMock(spec=ssl.SSLContext)
+    transport = PanelRestTransport(port=8443, ssl_context=anchor, httpx_client=None, ca_pem="pem")
+    panel = _panel_with_model("MAIN_32")
+    order: list[str] = []
+    panel_schema.side_effect = lambda *_args, **_kwargs: (
+        order.append("schema") or PARENT_CHILD_PANEL_SCHEMA
+    )
+
+    with (
+        patch("custom_components.span_panel.panel_rest_transport", return_value=transport),
+        _stand_ins(hass, panel) as client_cls,
+    ):
+        client_cls.side_effect = lambda *_args, **_kwargs: order.append("client") or panel.client
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+
+    panel_schema.assert_awaited_once_with(
+        "192.168.1.50",
+        port=8443,
+        httpx_client=get_async_client(hass),
+        ssl_context=anchor,
+    )
+    assert order == ["schema", "client"]
+
+
+async def test_removing_a_refused_entry_clears_the_flat_firmware_repair(
+    hass: HomeAssistant, panel_schema: AsyncMock
+) -> None:
+    """The Repair is linked to its entry, so Home Assistant deletes it with the entry."""
+    entry = _installed_entry()
+    entry.add_to_hass(hass)
+    panel_schema.return_value = FLAT_PANEL_SCHEMA
+    assert await _boot(hass, entry, _panel_with_model("MAIN_32")) is False
+    assert _flat_firmware_issue(hass) is not None
+
+    assert await hass.config_entries.async_remove(entry.entry_id) == {"require_restart": False}
+
+    assert _flat_firmware_issue(hass) is None
+
+
+async def test_a_live_circuit_device_cannot_be_deleted(hass: HomeAssistant) -> None:
+    """A circuit's device goes only once the panel no longer publishes the circuit.
+
+    Deleting the device of a circuit the panel still publishes would take its
+    entities with it until the next reload put them back, so it is refused as
+    deleting the panel is. A device left behind by a circuit that has gone from
+    the panel is the user's to delete.
+    """
+    serial = "sp3-242424-001"
+    kitchen = SpanCircuitSnapshotFactory.create(circuit_id="circuit-7", name="Kitchen Outlets")
+    gone = SpanCircuitSnapshotFactory.create(circuit_id="circuit-9", name="Old Workshop")
+    snapshot = SpanPanelSnapshotFactory.create(
+        serial_number=serial, circuits={kitchen.circuit_id: kitchen}
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="entry-devices", unique_id=serial)
+    entry.add_to_hass(hass)
+    panel_device_id = register_panel_device(hass, entry, serial)
+    coordinator = MagicMock()
+    coordinator.data = snapshot
+    entry.runtime_data = SpanPanelRuntimeData(
+        coordinator=coordinator,
+        panel_device_id=panel_device_id,
+        curation=CurationOverlay.empty(),
+        pv_binding=pv_binding_for(snapshot),
+        setup_snapshot=snapshot,
+    )
+    live, orphaned = (
+        register_circuit_device(hass, entry, serial, circuit, panel_device_id=panel_device_id)
+        for circuit in (kitchen, gone)
+    )
+
+    assert await async_remove_config_entry_device(hass, entry, live) is False
+    assert await async_remove_config_entry_device(hass, entry, orphaned) is True

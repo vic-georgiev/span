@@ -8,14 +8,17 @@ assuming otherwise would leave the gate untested while looking covered.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import timedelta
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import Context, Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
+from pytest_homeassistant.common import MockConfigEntry, MockUser
 from span_panel_api import ControlCommand, PublishOutcome, PublishState
 
 from custom_components.span_panel.const import DOMAIN, EVENT_CONTROL_COMMAND
@@ -24,6 +27,7 @@ from custom_components.span_panel.control_gate import (
     ControlGate,
     ControlLock,
     ControlMode,
+    ControlModeRefusal,
     ControlPolicy,
     async_bind_caller,
     outcome_is_failure,
@@ -224,7 +228,7 @@ async def test_a_migrated_entry_still_allows_a_contextless_command(
     """An upgrade must not start refusing the automations an install already runs."""
     entry = MockConfigEntry(domain=DOMAIN, title="Span Panel", version=7, minor_version=1)
     entry.add_to_hass(hass)
-    assert await async_migrate_entry(hass, entry) is True
+    await async_migrate_entry(hass, entry)
     gate = _gate_for_entry(hass, entry)
 
     token = async_bind_caller(Context(parent_id="automation-context"), "switch.x")
@@ -544,6 +548,119 @@ async def test_a_disabled_entry_refuses_an_administrator_too(hass: HomeAssistant
     assert err.value.translation_key == "control_disabled"
 
 
+# ---------- the order the gate refuses in ----------
+
+_NO_USER: Final = "no user"
+_ADMIN: Final = "administrator"
+_NON_ADMIN: Final = "non-admin"
+
+_CONTROL_DISABLED: Final = "control_disabled"
+_LOCKED: Final = "control_locked"
+_CONTEXTLESS: Final = "contextless_control_refused"
+_ADMIN_ONLY: Final = "admin_only_control"
+
+_ALL, _ADMINS, _NOBODY = ControlMode.ALL_USERS, ControlMode.ADMIN_ONLY, ControlMode.DISABLED
+_ARMED, _OPEN = True, False
+_CONTEXTLESS_ALLOWED, _CONTEXTLESS_REFUSED = True, False
+
+GATE_ORDER: Final[Mapping[tuple[ControlMode, bool, bool, str], str | None]] = {
+    # `disabled` comes first, so it is the answer whatever else holds.
+    (_NOBODY, _ARMED, _CONTEXTLESS_ALLOWED, _NO_USER): _CONTROL_DISABLED,
+    (_NOBODY, _ARMED, _CONTEXTLESS_ALLOWED, _ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _ARMED, _CONTEXTLESS_ALLOWED, _NON_ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _ARMED, _CONTEXTLESS_REFUSED, _NO_USER): _CONTROL_DISABLED,
+    (_NOBODY, _ARMED, _CONTEXTLESS_REFUSED, _ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _ARMED, _CONTEXTLESS_REFUSED, _NON_ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_ALLOWED, _NO_USER): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_ALLOWED, _ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_ALLOWED, _NON_ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_REFUSED, _NO_USER): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_REFUSED, _ADMIN): _CONTROL_DISABLED,
+    (_NOBODY, _OPEN, _CONTEXTLESS_REFUSED, _NON_ADMIN): _CONTROL_DISABLED,
+    # Then the lock, which refuses everyone while armed, administrators too.
+    (_ALL, _ARMED, _CONTEXTLESS_ALLOWED, _NO_USER): _LOCKED,
+    (_ALL, _ARMED, _CONTEXTLESS_ALLOWED, _ADMIN): _LOCKED,
+    (_ALL, _ARMED, _CONTEXTLESS_ALLOWED, _NON_ADMIN): _LOCKED,
+    (_ALL, _ARMED, _CONTEXTLESS_REFUSED, _NO_USER): _LOCKED,
+    (_ALL, _ARMED, _CONTEXTLESS_REFUSED, _ADMIN): _LOCKED,
+    (_ALL, _ARMED, _CONTEXTLESS_REFUSED, _NON_ADMIN): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_ALLOWED, _NO_USER): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_ALLOWED, _ADMIN): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_ALLOWED, _NON_ADMIN): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_REFUSED, _NO_USER): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_REFUSED, _ADMIN): _LOCKED,
+    (_ADMINS, _ARMED, _CONTEXTLESS_REFUSED, _NON_ADMIN): _LOCKED,
+    # Then a command with no user, where the option refuses one.
+    (_ALL, _OPEN, _CONTEXTLESS_ALLOWED, _NO_USER): None,
+    (_ALL, _OPEN, _CONTEXTLESS_ALLOWED, _ADMIN): None,
+    (_ALL, _OPEN, _CONTEXTLESS_ALLOWED, _NON_ADMIN): None,
+    (_ALL, _OPEN, _CONTEXTLESS_REFUSED, _NO_USER): _CONTEXTLESS,
+    (_ALL, _OPEN, _CONTEXTLESS_REFUSED, _ADMIN): None,
+    (_ALL, _OPEN, _CONTEXTLESS_REFUSED, _NON_ADMIN): None,
+    # Then `admin_only`, which judges only a caller who has a user.
+    (_ADMINS, _OPEN, _CONTEXTLESS_ALLOWED, _NO_USER): None,
+    (_ADMINS, _OPEN, _CONTEXTLESS_ALLOWED, _ADMIN): None,
+    (_ADMINS, _OPEN, _CONTEXTLESS_ALLOWED, _NON_ADMIN): _ADMIN_ONLY,
+    (_ADMINS, _OPEN, _CONTEXTLESS_REFUSED, _NO_USER): _CONTEXTLESS,
+    (_ADMINS, _OPEN, _CONTEXTLESS_REFUSED, _ADMIN): None,
+    (_ADMINS, _OPEN, _CONTEXTLESS_REFUSED, _NON_ADMIN): _ADMIN_ONLY,
+}
+"""What the gate answers a priority command, by mode, lock, contextless option and caller.
+
+The translation key it refuses with, or None where it lets the command
+through. A priority command, so the relay debounce never comes into it.
+Written out rather than derived, so it states the order the gate checks in --
+`disabled`, the lock, contextless control, `admin_only` -- and moving one
+check past another changes a row.
+"""
+
+
+def _order_id(case: tuple[ControlMode, bool, bool, str]) -> str:
+    mode, armed, allow_contextless, caller = case
+    lock = "armed" if armed else "open"
+    contextless = "contextless allowed" if allow_contextless else "contextless refused"
+    return f"{mode}-{lock}-{contextless}-{caller}"
+
+
+def test_the_order_table_covers_every_case() -> None:
+    """Every mode, lock state, contextless option and kind of caller has a row."""
+    assert set(GATE_ORDER) == {
+        (mode, armed, allow_contextless, caller)
+        for mode in ControlMode
+        for armed in (_ARMED, _OPEN)
+        for allow_contextless in (_CONTEXTLESS_ALLOWED, _CONTEXTLESS_REFUSED)
+        for caller in (_NO_USER, _ADMIN, _NON_ADMIN)
+    }
+
+
+@pytest.mark.parametrize("case", list(GATE_ORDER), ids=[_order_id(case) for case in GATE_ORDER])
+@pytest.mark.asyncio
+async def test_the_gate_refuses_in_its_order(
+    hass: HomeAssistant, case: tuple[ControlMode, bool, bool, str]
+) -> None:
+    """The first check that applies is the refusal, whichever others would also apply."""
+    mode, armed, allow_contextless, caller = case
+    gate = _gate(
+        hass, mode=mode, allow_contextless=allow_contextless, lock=ControlLock(armed=armed)
+    )
+    context = (
+        Context()
+        if caller == _NO_USER
+        else Context(user_id=MockUser(is_owner=caller == _ADMIN).add_to_hass(hass).id)
+    )
+
+    refused: str | None = None
+    token = async_bind_caller(context, "select.span_panel_kitchen_priority")
+    try:
+        await gate.before_publish(PRIORITY)
+    except ServiceValidationError as err:
+        refused = err.translation_key
+    finally:
+        CONTROL_CALLER.reset(token)
+
+    assert refused == GATE_ORDER[case]
+
+
 # ---------- the audit ----------
 
 
@@ -683,6 +800,23 @@ def test_an_entry_with_no_control_options_gets_the_defaults() -> None:
     assert policy.relay_debounce_seconds == 2.0
 
 
+@pytest.mark.parametrize(
+    ("mode", "refusal"),
+    [
+        (ControlMode.ALL_USERS, None),
+        (ControlMode.ADMIN_ONLY, None),
+        (ControlMode.DISABLED, ControlModeRefusal.CONTROL_DISABLED),
+    ],
+)
+def test_a_caller_with_no_user_is_refused_only_when_control_is_disabled(
+    mode: ControlMode, refusal: ControlModeRefusal | None
+) -> None:
+    """`admin_only` has no user to judge; whether such a command goes through is `allow_contextless`'s question."""
+    policy = replace(ControlPolicy.default(), mode=mode)
+
+    assert policy.refusal_for(is_admin=None) is refusal
+
+
 def test_an_unrecognised_mode_falls_back_to_the_permissive_one() -> None:
     """A typo in `.storage` must not lock a household out of its own panel."""
     policy = ControlPolicy.from_options({"control_mode": "nonsense"})
@@ -696,13 +830,29 @@ def test_a_negative_lock_timeout_turns_the_feature_off() -> None:
     assert ControlPolicy.from_options({"control_lock_timeout": 0}).lock_enabled is True
 
 
+def test_disabled_control_has_no_lock_whatever_its_timeout() -> None:
+    """The lock switch is a control entity, so `disabled` does not create it either."""
+    for timeout in (-1, 0, 30):
+        policy = ControlPolicy.from_options(
+            {"control_lock_timeout": timeout, "control_mode": ControlMode.DISABLED.value}
+        )
+        assert policy.lock_enabled is False
+
+
+@pytest.mark.parametrize(
+    "lock_timeout_minutes",
+    [pytest.param(None, id="no_lock"), pytest.param(0.0, id="lock_configured")],
+)
 @pytest.mark.asyncio
-async def test_a_disabled_entry_creates_no_control_entities(hass: HomeAssistant) -> None:
-    """The half of `disabled` this test actually proves: nothing is created.
+async def test_a_disabled_entry_creates_no_control_entities(
+    hass: HomeAssistant, lock_timeout_minutes: float | None
+) -> None:
+    """The half of `disabled` this test actually proves: nothing is created, the control lock included.
 
     That the registry entries *survive* is the other half, and it is asserted
     separately below rather than in this docstring — a claim made here and
-    checked nowhere reads as coverage to anyone auditing by name.
+    checked nowhere reads as coverage to anyone auditing by name. For the lock
+    switch, `test_control_lock_state.py` asserts it through a real reload.
     """
     from custom_components.span_panel.switch import async_setup_entry
 
@@ -726,9 +876,10 @@ async def test_a_disabled_entry_creates_no_control_entities(hass: HomeAssistant)
         control_policy=ControlPolicy(
             mode=ControlMode.DISABLED,
             allow_contextless=True,
-            lock_timeout_minutes=None,
+            lock_timeout_minutes=lock_timeout_minutes,
             relay_debounce_seconds=2.0,
         ),
+        control_lock=ControlLock(armed=False),
     )
 
     added: list[object] = []
@@ -757,7 +908,7 @@ def _lock_switch(hass: HomeAssistant, lock: ControlLock, timeout: float | None):
         lock_timeout_minutes=timeout,
         relay_debounce_seconds=0.0,
     )
-    entity = SpanPanelControlLockSwitch(coordinator, lock, policy, "SPAN Panel")
+    entity = SpanPanelControlLockSwitch(coordinator, lock, policy)
     entity.hass = hass
     entity.async_write_ha_state = MagicMock()
     return entity
@@ -850,26 +1001,17 @@ async def test_a_refused_relay_leaves_the_switch_where_it_was(
     Nothing changed on the panel, so no coordinator update is coming to correct
     an optimistic write — it would simply stay wrong.
     """
-    from custom_components.span_panel.switch import SpanPanelCircuitsSwitch
-
-    from .factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory
+    from .factories import SpanCircuitSnapshotFactory
+    from .helpers import added_circuit_switch
 
     circuit = SpanCircuitSnapshotFactory.create(
         circuit_id="1", name="Kitchen", relay_state="OPEN", is_user_controllable=True
     )
-    coordinator = MagicMock()
-    coordinator.data = SpanPanelSnapshotFactory.create(circuits={"1": circuit})
-    coordinator.config_entry = MagicMock()
-    coordinator.config_entry.options = {}
-    coordinator.config_entry.title = "SPAN Panel"
-    coordinator.config_entry.data = {}
-    coordinator.client = MagicMock()
+    coordinator, entity = await added_circuit_switch(hass, circuit)
     coordinator.client.set_circuit_relay = AsyncMock(
         side_effect=ServiceValidationError("refused")
     )
 
-    entity = SpanPanelCircuitsSwitch(coordinator, "1", "SPAN Panel")
-    entity.hass = hass
     entity.async_write_ha_state = MagicMock()
     before = entity.is_on
 
@@ -891,20 +1033,13 @@ async def test_an_undelivered_relay_command_does_not_move_the_switch(
     later -- and it is worded as the different fact it is: this one resolved an
     address and was never handed to the broker.
     """
-    from custom_components.span_panel.switch import SpanPanelCircuitsSwitch
-
-    from .factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory
+    from .factories import SpanCircuitSnapshotFactory
+    from .helpers import added_circuit_switch
 
     circuit = SpanCircuitSnapshotFactory.create(
         circuit_id="1", name="Kitchen", relay_state="OPEN", is_user_controllable=True
     )
-    coordinator = MagicMock()
-    coordinator.data = SpanPanelSnapshotFactory.create(circuits={"1": circuit})
-    coordinator.config_entry = MagicMock()
-    coordinator.config_entry.options = {}
-    coordinator.config_entry.title = "SPAN Panel"
-    coordinator.config_entry.data = {}
-    coordinator.client = MagicMock()
+    coordinator, entity = await added_circuit_switch(hass, circuit)
     coordinator.client.set_circuit_relay = AsyncMock(
         return_value=PublishOutcome(
             state=PublishState.FAILED,
@@ -914,8 +1049,6 @@ async def test_an_undelivered_relay_command_does_not_move_the_switch(
         )
     )
 
-    entity = SpanPanelCircuitsSwitch(coordinator, "1", "SPAN Panel")
-    entity.hass = hass
     entity.async_write_ha_state = MagicMock()
     before = entity.is_on
 
@@ -943,20 +1076,13 @@ async def test_a_handed_over_relay_command_still_shows_the_requested_state(
     already have been acted on, so both keep the optimistic write that `FAILED`
     and a refusal are denied.
     """
-    from custom_components.span_panel.switch import SpanPanelCircuitsSwitch
-
-    from .factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory
+    from .factories import SpanCircuitSnapshotFactory
+    from .helpers import added_circuit_switch
 
     circuit = SpanCircuitSnapshotFactory.create(
         circuit_id="1", name="Kitchen", relay_state="OPEN", is_user_controllable=True
     )
-    coordinator = MagicMock()
-    coordinator.data = SpanPanelSnapshotFactory.create(circuits={"1": circuit})
-    coordinator.config_entry = MagicMock()
-    coordinator.config_entry.options = {}
-    coordinator.config_entry.title = "SPAN Panel"
-    coordinator.config_entry.data = {}
-    coordinator.client = MagicMock()
+    coordinator, entity = await added_circuit_switch(hass, circuit)
     coordinator.client.set_circuit_relay = AsyncMock(
         return_value=PublishOutcome(
             state=state,
@@ -967,8 +1093,6 @@ async def test_a_handed_over_relay_command_still_shows_the_requested_state(
         )
     )
 
-    entity = SpanPanelCircuitsSwitch(coordinator, "1", "SPAN Panel")
-    entity.hass = hass
     entity.async_write_ha_state = MagicMock()
 
     await entity.async_turn_on()

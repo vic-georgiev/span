@@ -13,7 +13,8 @@ Nothing here imports anything from this package at runtime except
 `SpanPanelCoordinator` is needed only as an annotation, so it is imported under
 `TYPE_CHECKING`: a module that wants to say "this is a SPAN entry" should not
 have to pull in the coordinator and, through it, the schema and sensor
-machinery.
+machinery. `CircuitIdBase` is imported the same way, and its module imports
+this one.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from .curation import CurationOverlay
 if TYPE_CHECKING:
     from span_panel_api import SpanPanelSnapshot
 
+    from .circuit_object_ids import CircuitIdBase
     from .coordinator import SpanPanelCoordinator
     from .pv_binding import PvBinding
 
@@ -87,6 +89,12 @@ class SpanPanelRuntimeData:
     # is the default policy's lock rather than a bare `ControlLock()`, whose
     # disarmed state would be a promise this class is in no position to make.
     control_lock: ControlLock = field(default_factory=_default_control_lock)
+    # What each circuit entity's id base is worked out from, by circuit id.
+    # Recorded by every circuit entity on a circuit's device as it is built,
+    # enabled or not, so the bases of a circuit can be worked out again when
+    # its device is renamed in Home Assistant, which reloads nothing. See
+    # `circuit_object_ids`.
+    circuit_id_bases: dict[str, list[CircuitIdBase]] = field(default_factory=dict)
 
 
 type SpanPanelConfigEntry = ConfigEntry[SpanPanelRuntimeData]
@@ -102,11 +110,13 @@ def loaded_runtime_data(entry: ConfigEntry) -> SpanPanelRuntimeData | None:
     `async_remove_config_entry_device`.
 
     Both halves of the check are real. `ConfigEntry.runtime_data` is a bare
-    annotation that core deletes on unload (`config_entries.py:1044-1045`), so
-    the attribute is genuinely absent on an entry that has not finished setting
-    up -- hence `getattr` with a default rather than an attribute read. And what
-    is there is whatever the owning integration put there, so `isinstance` is
-    what says it is ours; a test double may put anything at all in it.
+    annotation, and core deletes it only once an unload succeeds, in
+    `ConfigEntry.async_unload`. So the attribute is genuinely absent on an entry
+    never set up or already unloaded -- hence `getattr` with a default rather
+    than an attribute read -- while a setup that fails after setting it leaves
+    it in place. And what is there is whatever the owning integration put
+    there, so `isinstance` is what says it is ours; a test double may put
+    anything at all in it.
 
     One helper, one answer. It lives here rather than in `services` because
     `services` is not a leaf and half the callers are not services: this module

@@ -40,9 +40,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util import dt as dt_util
 from homeassistant.util.json import JsonValueType
-import voluptuous as vol
+import probatio as vol
 
 from .cloud.client import SpanCloudClient
 from .cloud.link import async_linked_cloud_panel, cloud_account
@@ -369,8 +370,15 @@ class HistoryDownloadView(HomeAssistantView):
 
 
 def async_register_history_export(hass: HomeAssistant) -> None:
-    """Register the action, the websocket command and the download view, once."""
-    hass.services.async_register(
+    """Register the action, the websocket command and the download view, once.
+
+    The action follows Home Assistant's admin-service rule, as the websocket
+    command does: it opens the linked SPAN account and writes files, so a
+    logged-in user who is not an administrator is refused, while an automation,
+    which has no user, runs the daily export.
+    """
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "export_history",
         _async_handle_export,

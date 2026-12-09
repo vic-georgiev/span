@@ -55,7 +55,7 @@ from .const import CONF_DEVICE_NAME, USE_CIRCUIT_NUMBERS
 from .control_gate import ControlMode
 from .coordinator import SpanPanelCoordinator
 from .entity import SpanPanelEntity
-from .field_paths import DerivedReason, FieldPathDeclarationMixin
+from .field_paths import FieldPathDeclarationMixin
 from .helpers import build_evse_unique_id_for_entry, resolve_evse_display_suffix
 from .load_settings import offers_load_settings, powerup_rank_numbers
 from .runtime import SpanPanelConfigEntry
@@ -89,14 +89,13 @@ class SpanEvseNumberEntityDescription(NumberEntityDescription, SpanEvseNumberReq
 
 EVSE_CHARGE_CURRENT_LIMIT: Final = SpanEvseNumberEntityDescription(
     key="evse_charge_current_limit",
+    # A plain declaration: the adapter maps the limit from the charger's own
+    # `$description`, so the producible gate covers it, and the control gets its
+    # Repair mention and its unavailability when the charger stops resolving
+    # the property. The ceiling it reads for its maximum is not declared
+    # alongside; see `evse.charge_current_ceiling_a` in `RESIDUAL_EXEMPT_PATHS`
+    # for why validation is kept from it.
     field_path="evse.charge_current_limit_a",
-    # One field, produced by schema_1 alone: flat firmware's `evse` device type
-    # carries `advertised-current` — what the charger is offering the vehicle,
-    # read-only — and no settable ceiling anywhere, so the both-adapters gate
-    # cannot be satisfied. schema_1 carries a metadata row for the field, which
-    # is what makes the path SCHEMA_1_ONLY rather than NEITHER and buys the
-    # entity unit validation against the charger's own `$description`.
-    derived=DerivedReason.SCHEMA_CONDITIONAL_FIELD,
     translation_key="evse_charge_current_limit",
     device_class=NumberDeviceClass.CURRENT,
     native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
@@ -181,9 +180,9 @@ class SpanEvseNumber(SpanPanelEntity, NumberEntity):
         use_circuit_numbers = data_coordinator.config_entry.options.get(USE_CIRCUIT_NUMBERS, False)
         display_suffix = resolve_evse_display_suffix(evse, snapshot, use_circuit_numbers)
 
-        # The charger's own name, kept because both ways this control can fail
-        # are reported to a person. `_evse_id` is the node id the wire uses; it
-        # names nothing the user can see on their dashboard.
+        # The charger's own name, for the log line of each command. `_evse_id` is
+        # the node id the wire uses; it names nothing the user can see on their
+        # dashboard.
         self._charger_name = evse_display_name(evse, panel_name, display_suffix)
 
         self._attr_device_info = evse_device_info(
@@ -205,10 +204,7 @@ class SpanEvseNumber(SpanPanelEntity, NumberEntity):
         self._apply(evse)
 
     def _evse(self) -> SpanEvseSnapshot:
-        snapshot: SpanPanelSnapshot | None = self.coordinator.data
-        if snapshot is None:
-            return EMPTY_EVSE
-        return snapshot.evse.get(self._evse_id, EMPTY_EVSE)
+        return self.coordinator.data.evse.get(self._evse_id, EMPTY_EVSE)
 
     def _apply(self, evse: SpanEvseSnapshot) -> None:
         """Take the reading and the bound the panel currently publishes.
@@ -303,6 +299,8 @@ class SpanEvseNumber(SpanPanelEntity, NumberEntity):
         `_async_control` every control in this integration shares. A refusal
         never resolved an address; a `FAILED` outcome resolved one and was never
         handed over, which the library promises means it will not arrive later.
+        Either names the charger as its card is shown, the user's name for it
+        included.
         """
         client = self.coordinator.client
         await self._async_control(
@@ -310,7 +308,7 @@ class SpanEvseNumber(SpanPanelEntity, NumberEntity):
             command=f"a charge-current limit for {self._charger_name}",
             failed_key="evse_charge_limit_failed",
             not_delivered_key="evse_charge_limit_not_delivered",
-            placeholders={"charger": self._charger_name},
+            placeholders={"charger": self._displayed_device_name()},
         )
 
         await self.coordinator.async_request_refresh()

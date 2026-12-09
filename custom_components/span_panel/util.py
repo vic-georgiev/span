@@ -4,9 +4,16 @@ from dataclasses import dataclass
 import logging
 from typing import Final
 
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import (
+    AnyDeviceEntry,
+    ChildDeviceEntry,
+    ChildDeviceInfo,
+    DeviceInfo,
+    DeviceRegistry,
+)
 from span_panel_api import (
     SpanBatterySnapshot,
+    SpanCircuitSnapshot,
     SpanEvseSnapshot,
     SpanMidSnapshot,
     SpanPanelSnapshot,
@@ -14,6 +21,8 @@ from span_panel_api import (
 )
 
 from .const import DOMAIN
+from .helpers import circuit_device_name
+from .id_builder import build_circuit_device_identifier, circuit_id_from_device_identifier
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -139,15 +148,15 @@ def pv_device_ref(identifier: str, panel_identifier: str) -> PvDeviceRef | None:
     Anchored on this panel's own prefix rather than tested as an infix, as
     `classify_sub_device_identifier` must be for kinds it cannot anchor: here
     the panel is known, so a charger whose node id contains `_pv_`, an adopted
-    device, or another panel's card cannot be mistaken for one of these.
+    device, or another panel's card cannot be mistaken for one of these. Each
+    card is read back through the module's one builder of its identifier: the
+    Solar card's by `is_pv_device_identifier`, an inverter's by
+    `inverter_key_of_device_identifier`.
     """
-    solar = f"{panel_identifier}_{SUB_DEVICE_PV}"
-    if identifier == solar:
+    if is_pv_device_identifier(panel_identifier, identifier):
         return PvDeviceRef(None)
-    key = identifier.removeprefix(f"{solar}_")
-    if key and key != identifier:
-        return PvDeviceRef(key)
-    return None
+    key = inverter_key_of_device_identifier(panel_identifier, identifier)
+    return PvDeviceRef(key) if key is not None else None
 
 
 def snapshot_to_device_info(
@@ -161,12 +170,14 @@ def snapshot_to_device_info(
     `info` node where it publishes them, and fall back to the strings this
     integration has always shown where it does not.
 
-    **The fallbacks are the point, not a courtesy.** Flat firmware declares none
-    of the three, so every existing installation lands on them; a panel that
-    omits one must keep the card it has rather than losing a row. `hw_version`
-    has no such string to fall back to and so is simply absent on flat --
-    `DeviceInfo` omits a `None` field, which is the difference between "this
-    panel does not report a revision" and "this panel reports a blank one".
+    **The fallbacks are the point, not a courtesy.** A panel that omits one of
+    the three must keep the card it has rather than losing a row. `hw_version`
+    has no such string to fall back to and so is simply absent where the panel
+    publishes none. It is passed as None rather than left unset: `DeviceInfo`
+    keeps a None, leaving out only a field never set, and the registry writes
+    it, so a revision the panel stops reporting is cleared rather than left
+    standing. That None is the difference between "this panel does not report
+    a revision" and "this panel reports a blank one".
     """
     configuration_url = f"http://{host}" if host else None
 
@@ -185,6 +196,39 @@ def snapshot_to_device_info(
     )
 
 
+def bess_device_identifier(panel_identifier: str) -> str:
+    """Return the registry identifier of the panel's battery card: `{panel serial}_bess`.
+
+    The one builder of it: the card's `DeviceInfo` (`bess_device_info`) and an
+    extension that joins the card (`extension.extension_device_identifier`)
+    ask here. `classify_sub_device_identifier` reads its kind back by the
+    `SUB_DEVICE_BESS` token it ends in.
+    """
+    return f"{panel_identifier}_{SUB_DEVICE_BESS}"
+
+
+def mid_device_identifier(panel_identifier: str) -> str:
+    """Return the registry identifier of the panel's microgrid interconnect card: `{panel serial}_mid`.
+
+    The one builder of it, for `mid_device_info` and for an extension that joins
+    the card (`extension.extension_device_identifier`).
+    `classify_sub_device_identifier` reads its kind back by the
+    `SUB_DEVICE_MID` token it ends in.
+    """
+    return f"{panel_identifier}_{SUB_DEVICE_MID}"
+
+
+def evse_device_identifier(panel_identifier: str, node_id: str) -> str:
+    """Return the registry identifier of a charger's card: `{panel serial}_evse_{node id}`.
+
+    The one builder of it, for `evse_device_info` and for an extension that
+    joins the card (`extension.extension_device_identifier`), whose subject's
+    instance key is the charger's node id. `classify_sub_device_identifier`
+    reads its kind back by the `_evse_` infix.
+    """
+    return f"{panel_identifier}_{SUB_DEVICE_EVSE}_{node_id}"
+
+
 def bess_device_info(
     panel_identifier: str,
     battery: SpanBatterySnapshot,
@@ -200,11 +244,10 @@ def bess_device_info(
     """
     name = f"{panel_name} Battery"
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{panel_identifier}_{SUB_DEVICE_BESS}")},
+        identifiers={(DOMAIN, bess_device_identifier(panel_identifier))},
         name=name,
         manufacturer=battery.vendor_name or "Unknown",
-        # `model` is the human designation on both schemas now: v1.0 publishes it as
-        # `info/model` and schema_0 translates flat's `bess/product-name` into it.
+        # `model` is the human designation, which the BESS publishes as `info/model`.
         model=battery.model or "Battery Storage",
         serial_number=battery.serial_number,
         sw_version=battery.software_version,
@@ -227,15 +270,13 @@ def mid_device_info(
     keeps the integration's model in step with the library's rather than folding a
     device's properties onto the panel.
 
-    Purely additive: no flat panel publishes a MID, so nothing a user has today changes.
-
     Linked to the panel, matching BESS and EVSE, even though the wire tree makes the
     MID a child of the BESS. Home Assistant's device graph is about what a user navigates,
     and every SPAN sub-device hangs off the panel there; mirroring the Homie parentage
     would put the MID one level deeper than its siblings for no reader's benefit.
     """
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{panel_identifier}_{SUB_DEVICE_MID}")},
+        identifiers={(DOMAIN, mid_device_identifier(panel_identifier))},
         name=f"{panel_name} Microgrid Interconnect",
         manufacturer=mid.vendor_name or "Unknown",
         model=mid.model or "Microgrid Interconnect Device",
@@ -245,10 +286,10 @@ def mid_device_info(
         # so `or ""` here would invent a row for a panel that published nothing. The
         # library preserves that distinction for the same reason.
         #
-        # Unguarded on schema, deliberately: r202633 documents both on the MID's `info`
-        # node, and flat publishes no MID at all, so `has_mid` keeps every caller of this
-        # builder off a flat panel. A conditional here would be unreachable code implying
-        # a case that cannot arise.
+        # Read without a schema or version gate, deliberately: r202633 documents both
+        # on the MID's `info` node, and `has_mid` keeps every caller of this builder
+        # off a panel that declares no MID. A conditional here would be unreachable
+        # code implying a case that cannot arise.
         sw_version=mid.software_version,
         hw_version=mid.hardware_version,
         via_device_id=panel_device_id,
@@ -272,13 +313,16 @@ def evse_display_name(
     panel_name: str,
     display_suffix: str | None = None,
 ) -> str:
-    """Return what this charger is called wherever a person reads about it.
+    """Return the name a charger's device card is registered under.
 
-    Separate from the builder below because a charger is named in two places
-    that have to agree: its device card, and any message about it. The wire
-    calls a charger by its node id, which is what the panel needs and what
-    nobody reading a notification can act on -- so anything user-facing asks
-    here instead.
+    It is what the device list shows until the user renames the charger there.
+    The errors its controls raise name the card as Home Assistant shows it
+    (`SpanPanelEntity._displayed_device_name`) rather than by this. Separate
+    from the builder below because those controls keep it as `_charger_name`,
+    to name the charger in the log line of each command they send
+    (`command=`). The wire calls a charger by its node id, which is what the
+    panel needs and what nobody reading a message can act on, so nothing
+    user-facing names it by that.
     """
     base_name = evse.model or "EV Charger"
     name = f"{base_name} ({display_suffix})" if display_suffix else base_name
@@ -295,7 +339,7 @@ def evse_device_info(
 ) -> DeviceInfo:
     """Create DeviceInfo for an EVSE sub-device linked to the parent panel."""
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{panel_identifier}_{SUB_DEVICE_EVSE}_{evse.node_id}")},
+        identifiers={(DOMAIN, evse_device_identifier(panel_identifier, evse.node_id))},
         name=evse_display_name(evse, panel_name, display_suffix),
         manufacturer=evse.vendor_name or "SPAN",
         model=evse.model or "SPAN Drive",
@@ -336,10 +380,10 @@ def pv_device_info(
     a producer publishes one.
 
     **No area is seeded**, so an upgraded installation has to assign this card to
-    an area the way it assigned the battery's and the chargers'. Both routes were
-    considered and neither is clean. `DeviceInfo`'s `suggested_area` is deprecated
-    with `breaks_in_ha_version="2026.9"`, one release past the version pinned
-    here, so adopting it would be adopting a removal. An explicit
+    an area the way it assigned the battery's and the chargers'. Two routes were
+    considered. `DeviceInfo`'s `suggested_area` seeds an area only when Core
+    creates the device. It is not deprecated: what Core deprecated, and removed
+    in 2026.11, is the `suggested_area` a stored `DeviceEntry` carried. An explicit
     `device_registry.async_update_device(area_id=...)` after setup cannot tell an
     area a user deliberately cleared from one never assigned -- the registry
     records `None` for both -- so it would silently re-assign the card on every
@@ -347,7 +391,7 @@ def pv_device_info(
     and each charger seed no area either.
     """
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{panel_identifier}_{SUB_DEVICE_PV}")},
+        identifiers={(DOMAIN, pv_device_identifier(panel_identifier))},
         name=f"{panel_name} Solar",
         manufacturer=pv.vendor_name or "Unknown",
         model=pv.model or "Solar Inverter",
@@ -362,6 +406,54 @@ def pv_device_info(
 
 EMPTY_PV: Final = SpanPVSnapshot()
 """Stand-in for an inverter that has left the snapshot, as `EMPTY_EVSE` is for a charger."""
+
+
+def pv_device_identifier(panel_identifier: str) -> str:
+    """Return the registry identifier of the panel's Solar card: `{panel serial}_pv`.
+
+    The one builder of it: the card's `DeviceInfo` (`pv_device_info`) and an
+    extension that joins the card (`extension.extension_device_identifier`)
+    ask here, and `is_pv_device_identifier` reads it back. Each inverter's
+    card, on a panel with several, is this identifier with its key after it
+    (`pv_inverter_device_identifier`).
+    """
+    return f"{panel_identifier}_{SUB_DEVICE_PV}"
+
+
+def is_pv_device_identifier(panel_identifier: str, identifier: str) -> bool:
+    """Whether `identifier` is this panel's Solar card's, the reading end of `pv_device_identifier`."""
+    return identifier == pv_device_identifier(panel_identifier)
+
+
+def _pv_inverter_identifier_prefix(panel_identifier: str) -> str:
+    """Return what every inverter card's identifier on this panel starts with: `{panel serial}_pv_`."""
+    return f"{pv_device_identifier(panel_identifier)}_"
+
+
+def pv_inverter_device_identifier(panel_identifier: str, inverter_key: str) -> str:
+    """Return the registry identifier of an inverter's own card: `{panel serial}_pv_{inverter key}`.
+
+    The one builder of it: the card's `DeviceInfo`, an extension that joins
+    the card (`extension.extension_device_identifier`) and the device-id
+    migration all ask here, and `inverter_key_of_device_identifier` reads it
+    back. Where `inverter_key` is the feeding circuit's id, the migration
+    builds this for the circuit's old id and its new one to re-key the card
+    in place.
+    """
+    return f"{_pv_inverter_identifier_prefix(panel_identifier)}{inverter_key}"
+
+
+def inverter_key_of_device_identifier(panel_identifier: str, identifier: str) -> str | None:
+    """Return the inverter key an inverter card's identifier carries on this panel, or None.
+
+    The reading end of `pv_inverter_device_identifier`, sharing its spelling.
+    It answers only for an identifier of exactly that form, with this panel's
+    identifier as given and a non-empty key, and returns the key whole.
+    """
+    prefix = _pv_inverter_identifier_prefix(panel_identifier)
+    if not identifier.startswith(prefix):
+        return None
+    return identifier[len(prefix) :] or None
 
 
 def pv_inverter_device_info(
@@ -393,10 +485,154 @@ def pv_inverter_device_info(
     if display_suffix and display_suffix != label:
         name = f"{name} ({display_suffix})"
     return DeviceInfo(
-        identifiers={(DOMAIN, f"{panel_identifier}_{SUB_DEVICE_PV}_{inverter_key}")},
+        identifiers={(DOMAIN, pv_inverter_device_identifier(panel_identifier, inverter_key))},
         name=name,
         manufacturer=pv.vendor_name or "Unknown",
         model=pv.model or "Solar Inverter",
         sw_version=pv.software_version,
         via_device_id=panel_device_id,
     )
+
+
+def circuit_device_info(
+    serial: str,
+    circuit: SpanCircuitSnapshot,
+    circuit_id: str,
+    *,
+    panel_device_id: str,
+) -> ChildDeviceInfo:
+    """Create ChildDeviceInfo for a circuit's own device, a child of the panel device.
+
+    A child device rather than a sub-device. A circuit is a part of the panel,
+    not hardware with an identity of its own, so it links to the panel with
+    `parent_device_id` and carries no manufacturer, model or serial, which
+    `ChildDeviceInfo` has no field for. The parent is the panel device's
+    registry id, as `via_device_id` is for a sub-device.
+
+    `serial` is the panel's serial as its own device identifier carries it, and
+    `circuit_id` the snapshot's circuit key. Named by `circuit_device_name`.
+    """
+    return ChildDeviceInfo(
+        identifiers={(DOMAIN, build_circuit_device_identifier(serial, circuit_id))},
+        name=circuit_device_name(circuit, circuit_id),
+        parent_device_id=panel_device_id,
+    )
+
+
+def circuit_device(
+    device_registry: DeviceRegistry,
+    serial: str,
+    circuit_id: str,
+    *,
+    config_entry_id: str,
+) -> ChildDeviceEntry | None:
+    """Return a circuit's own device, or None where the registry holds none for it.
+
+    Looked up by the identifier `circuit_device_info` registers it under, within
+    the entry that owns the panel. A circuit has no device until its first
+    entity is added, and a charger's feed circuit has none at all where it has
+    neither a breaker switch nor a priority select.
+    """
+    return device_registry.async_get_child_device_by_identifier(
+        (DOMAIN, build_circuit_device_identifier(serial, circuit_id)), config_entry_id
+    )
+
+
+def circuit_id_of_device(serial: str, device: ChildDeviceEntry) -> str | None:
+    """Return the circuit a child device is the device of, on the panel with this serial, or None.
+
+    The reading end of `circuit_device_info`. A child device is a circuit's
+    only when an identifier of this integration's says so for this panel, so
+    another panel's circuit device and a child device of any other kind answer
+    None, whatever they are called and whatever they hang off.
+    """
+    for domain, identifier in device.identifiers:
+        if domain != DOMAIN:
+            continue
+        circuit_id = circuit_id_from_device_identifier(serial, identifier)
+        if circuit_id is not None:
+            return circuit_id
+    return None
+
+
+def device_display_name(device: AnyDeviceEntry) -> str | None:
+    """Return the name Home Assistant shows for a device: the user's, else the integration's.
+
+    A rename in Home Assistant is stored in `name_by_user`, and `name` stays the
+    name the integration registered the device under. Core shows the user's
+    wherever there is one, so anything that names a device to a person asks
+    here rather than reading `name` -- which is how the card's title kept a
+    panel's default name after the user renamed it.
+
+    Empty or None only for a device with neither, which each caller answers in
+    its own way. A circuit's entities are named by `effective_circuit_device_name`
+    instead, which falls back to the name the device is about to be given
+    rather than the one the registry holds.
+    """
+    return device.name_by_user or device.name
+
+
+def effective_circuit_device_name(
+    device_registry: DeviceRegistry,
+    serial: str,
+    circuit: SpanCircuitSnapshot,
+    circuit_id: str,
+    *,
+    config_entry_id: str,
+) -> str:
+    """Return the name Home Assistant composes a circuit's entity ids and names from.
+
+    Core reads a device's `name_by_user` ahead of its `name`, so a name the user
+    gave the circuit's device in Home Assistant is the answer wherever there is
+    one, whatever the panel calls the circuit.
+
+    Otherwise it is the name `circuit_device_info` gives the device now, not the
+    name the registry holds for it. A circuit entity is built before it is
+    added, and adding it writes that name over the registry's, so the
+    registry's is the circuit's name from before the rename on the panel that
+    this reload follows. An id read against the old name is answered for a
+    device that no longer carries it.
+    """
+    device = circuit_device(device_registry, serial, circuit_id, config_entry_id=config_entry_id)
+    if device is not None and device.name_by_user:
+        return device.name_by_user
+    return circuit_device_name(circuit, circuit_id)
+
+
+def circuit_display_name(
+    device_registry: DeviceRegistry,
+    serial: str,
+    circuit: SpanCircuitSnapshot,
+    circuit_id: str,
+    *,
+    config_entry_id: str,
+) -> str:
+    """Return a circuit's name as Home Assistant shows it, wherever the integration names the circuit.
+
+    A current alert's name is this one, in its text, the `alert_name` of its
+    event and its log line, so a person and an automation find the circuit
+    under the name Home Assistant shows.
+
+    Its own device's name (`device_display_name`): the user's where they renamed
+    the device, else the name it is registered under. Read from the registry
+    each time it is asked, so a rename made since setup is the name the next
+    alert carries. Unlike `effective_circuit_device_name`, a registered
+    device's `name` is read rather than the one it is about to be given:
+    between a rename on the panel and the reload that renames the device, Home
+    Assistant still shows the old one.
+
+    A circuit with no device takes the name `circuit_device_info` would give it
+    (`circuit_device_name`). A charger's feed circuit has none where it has
+    neither a breaker switch nor a priority select, and on the first setup after
+    an upgrade from a release before circuits had devices, the monitor judges
+    pushes before they are registered.
+
+    A circuit's device is always registered under a name, and Home Assistant
+    offers a user no way to clear it.
+    """
+    device = circuit_device(device_registry, serial, circuit_id, config_entry_id=config_entry_id)
+    if device is None:
+        return circuit_device_name(circuit, circuit_id)
+    if not (name := device_display_name(device)):
+        raise RuntimeError(f"The device of circuit {circuit_id} has no name to show")
+    return name

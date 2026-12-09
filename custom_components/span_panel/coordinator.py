@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import timedelta
 import logging
 from time import time as _epoch_time
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from .current_monitor import CurrentMonitor
@@ -15,15 +15,11 @@ if TYPE_CHECKING:
 
 from homeassistant.components.persistent_notification import async_create
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryNotReady,
-    HomeAssistantError,
-)
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from span_panel_api import SpanMqttClient, SpanPanelSnapshot
+from span_panel_api import FieldMetadata, SpanMqttClient, SpanPanelSnapshot
 from span_panel_api.exceptions import (
     SpanPanelAuthError,
     SpanPanelCAChangedError,
@@ -33,7 +29,10 @@ from span_panel_api.exceptions import (
 
 from .cloud.names import account_names, spaces_key, with_account_names
 from .const import DOMAIN
+from .device_id_migration import DeviceIdGuard, HoldsOldIds
 from .energy_orientation import EnergyCounter, EnergyMeter
+from .entry_issues import entry_removed
+from .entry_reloads import async_request_rebuild, async_update_entry_data_applied
 from .helpers import (
     circuit_has_a_breaker_switch,
     circuit_has_a_priority_select,
@@ -41,7 +40,7 @@ from .helpers import (
 )
 from .id_builder import build_circuit_unique_id
 from .leaf_repairs import async_clear_leaf_name_mismatch
-from .notices import async_raise, read_translations
+from .package_rating_manager import PackageRatingManager
 from .schema_repairs import async_sync_schema_issues
 from .schema_validation import SchemaFindings, evaluate_field_metadata
 from .sensor_definitions import sensor_descriptions_by_field_path
@@ -58,34 +57,6 @@ class EnergyOffsetSource(Protocol):
 
 
 _LOGGER = logging.getLogger(__name__)
-
-_UPGRADE_NOTICE: Final = "panel_upgraded"
-"""Names both the notice id and its translation section.
-
-One symbol for both because they are the same notice: a rename that moved only
-one of them would leave a standing notice pointing at strings that no longer
-exist, and the notice cannot be re-derived once the upgrade is over.
-"""
-
-_UPGRADE_FALLBACK: Final[dict[str, str]] = {
-    "title": "SPAN Panel firmware upgraded",
-    "body": (
-        "Your SPAN Panel reported a new eBus data model (**{previous} \u2192 {current}**), "
-        "which happens after a firmware upgrade. The integration reloaded so its devices "
-        "and entities match what the panel now publishes.\n\n"
-        "Nothing you rely on has gone away, and no automation changes are required.\n\n"
-        "**DSM Grid State** keeps its entity ID and its history, and now reads the "
-        "islanding state the Microgrid Interconnect Device (MID) senses rather than "
-        "inferring it. **Grid Islandable** now reflects whether a MID is present.\n\n"
-        "Entities that were renamed or replaced by the upgrade may need to be removed "
-        "manually if they remain unavailable."
-    ),
-}
-"""English text, used when no translation file can be read.
-
-Shorter than the translated body on purpose: this is the copy nobody proofreads,
-and the paragraphs it drops are elaboration rather than the facts a user needs.
-"""
 
 
 # Suppress the noisy "Manually updated span_panel data" DEBUG message that
@@ -150,6 +121,9 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         self._last_tick_epoch: float | None = None
         # Flag to track if a reload was requested
         self._reload_requested = False
+        # Set by `async_shutdown`. A rebuild asked for by a coordinator already
+        # shut down is moot: whatever shut it down rebuilt or removed the entry.
+        self._shut_down = False
         # Flag to track if panel is offline/unreachable
         self._panel_offline = False
         # Flag to track a transport that has stopped for good. Distinct from
@@ -170,6 +144,12 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         # mind about whether a circuit may be operated, in either direction.
         # None until the first snapshot, which is the baseline.
         self._known_settability: dict[str, tuple[bool, bool]] | None = None
+
+        # Armed by setup once the device-id migration has run
+        # (`arm_device_id_guard`). None until then, and nothing is asked. See
+        # `_device_ids_changed`.
+        self._device_id_guard: DeviceIdGuard | None = None
+        self._device_id_reload_asked = False
 
         # Schema validation — runs once SUCCESSFULLY; a pass that finds no
         # metadata yet leaves the flag unset so a later one can still answer.
@@ -203,6 +183,11 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
 
         # Graph horizon manager — set by async_setup_entry
         self.graph_horizon_manager: GraphHorizonManager | None = None
+
+        # Package ratings copied from the SPAN app. Built here so every reader of
+        # a rating has one to ask; `async_setup_entry` loads it and runs its first
+        # reconcile.
+        self.package_rating_manager = PackageRatingManager(hass, config_entry)
 
         update_interval = _STREAMING_FALLBACK_INTERVAL
 
@@ -258,8 +243,68 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         return self._transport_dead
 
     def request_reload(self) -> None:
-        """Request a reload of the integration."""
+        """Request a reload of the integration, started once the current update is done."""
         self._reload_requested = True
+
+    def arm_device_id_guard(self, snapshot: SpanPanelSnapshot, holds_old_ids: HoldsOldIds) -> None:
+        """Arm the device-id guard with the circuit ids this session is keyed by.
+
+        Called by `async_setup_entry` with the setup snapshot, once the device-id
+        migration has re-keyed what the entry holds to it. Every entity, device
+        and store the session builds or loads from then on is keyed by these.
+        `holds_old_ids` is `device_id_rekey.entry_holds_old_ids` for this entry,
+        which the guard asks about circuits that arrive later.
+        """
+        self._device_id_guard = DeviceIdGuard(snapshot.circuits.keys(), holds_old_ids)
+
+    def _device_ids_changed(self, snapshot: SpanPanelSnapshot) -> bool:
+        """Whether this snapshot carries, by new device ids, circuits this entry holds under old ones.
+
+        Two ways (`device_id_migration.DeviceIdGuard`): the panel updating its
+        firmware while this runs, so the session's circuits come back under new
+        ids; or circuits this session was set up without arriving under new
+        ids while the entry still holds their rows or devices under the old
+        ones. Nothing in the session can read such a snapshot: a circuit
+        entity looks up an id it lacks, monitoring finds none of the user's
+        overrides for the circuit, and the package ratings would be judged
+        against circuits they are not keyed by. So it is not reconciled,
+        published or post-processed, and the entry is rebuilt: the reload's
+        setup builds a fresh client, which waits for the new tree and its
+        names, and migrates on it. Asked for once per session and logged
+        once, straight from `entry_reloads` rather than through
+        `request_reload`, which waits for the post-update tasks this skips.
+
+        Keyed on what changed, the circuit ids, never on the firmware version,
+        which arrives on its own schedule. The guard judges a set of circuits
+        once, so a settled panel costs one set comparison per snapshot.
+        """
+        guard = self._device_id_guard
+        if guard is None or not guard.migration_pending(snapshot):
+            return False
+        if not self._device_id_reload_asked:
+            self._device_id_reload_asked = True
+            _LOGGER.info(
+                "%s now calls its circuits by new device ids; reloading so they are carried over",
+                self.config_entry.title or "SPAN Panel",
+            )
+            self._async_schedule_reload()
+        return True
+
+    @callback
+    def _async_schedule_reload(self) -> None:
+        """Ask for this entry's rebuild, unless this coordinator is already shut down.
+
+        `entry_reloads` decides when it runs, and runs one reload however many
+        parts of the integration ask: never inside the update that asked, which
+        the reload tears down; waiting for nothing but a reload of this entry
+        already under way; as Home Assistant's task rather than the entry's.
+
+        A coordinator already shut down is being replaced or removed, and a
+        request from it after the new setup began would cost one more reload.
+        """
+        if self._shut_down:
+            return
+        async_request_rebuild(self.hass, self.config_entry.entry_id)
 
     def _mark_panel_online(self) -> None:
         """Mark the panel online and log a recovery transition once."""
@@ -397,91 +442,23 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         The library rebuilds its parser on its own, which restores *reading* — values
         resolve again straight away. It cannot restore *topology*: devices and
         entities are created in `async_setup_entry` from the tree as it looked then.
-        v1.0 introduces a MID the flat tree has no equivalent for and re-keys the
-        EVSEs, so without a reload the panel reads correctly and still shows the old
-        device set. Observed exactly that on a live upgrade — data flowed, entities
-        did not appear, and a manual reload was needed.
+        A new generation can add devices and re-key the ones there were, so without
+        a reload the panel reads correctly and still shows the old device set. A
+        live upgrade showed exactly that — data flowed, entities did not appear,
+        and a manual reload was needed.
 
-        Scheduled rather than awaited: this is called from the client's own callback
-        fan-out, and reloading the entry tears down that client. `async_schedule_reload`
-        defers to the loop so the teardown does not run inside the object being torn
-        down.
+        Asked for rather than awaited: this is called from the client's own callback
+        fan-out, and reloading the entry tears down that client. The reload starts only
+        after the callback has returned (`_async_schedule_reload`), so the teardown does
+        not run inside the object being torn down.
         """
         _LOGGER.warning(
-            "SPAN panel firmware upgraded its eBus schema generation: data-model-version "
-            "%s -> %s. Reloading the integration so devices and entities match the new "
-            "tree; the MID and any re-keyed chargers appear after the reload.",
-            previous or "absent (flat)",
-            current or "absent (flat)",
+            "SPAN panel changed its eBus schema generation: data-model-version %s -> %s. "
+            "Reloading the integration so devices and entities match the new tree.",
+            previous or "absent",
+            current or "absent",
         )
-        self.hass.async_create_task(
-            self._explain_the_upgrade(previous, current), "span_panel_upgrade_notice"
-        )
-        self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
-
-    async def _explain_the_upgrade(self, previous: str | None, current: str | None) -> None:
-        """Tell the user what the new schema changed for them, once and durably.
-
-        Nothing they depend on goes away, which is worth saying plainly because a
-        firmware upgrade invites the opposite assumption.
-
-        `sensor.*_dsm_grid_state` keeps its entity id and its history and gets *more*
-        trustworthy. Under flat, `schema_0` derived it: the battery's `grid-state` when
-        one was commissioned, otherwise an inference from `dominant-power-source` and
-        whether any power was crossing the grid connection. Under v1.0 it reads the
-        islanding state the MID actually senses -- the heuristic v1.0 exists to retire,
-        retired.
-
-        `binary_sensor.*_grid_islandable` also survives. v1.0 publishes no panel-level
-        `grid-islandable`, on purpose: `devices/bess.md` reads backup capability from
-        the capability set, "a MID `grid` child means premises-segment backup", and
-        "there is no single 'islanded?' bit to reconcile". So it now reflects MID
-        presence, the classifier the spec nominates.
-
-        What is genuinely new is the MID device itself and its `grid-state`, the health
-        of the utility supply, which flat did not report at all.
-
-        **One notice, not two.** This used to be a hardcoded English notification
-        about the reload followed immediately by a translated Repair about the
-        consequences -- two rows in two different places for one event, which is
-        the same duplication that makes people stop reading either. They are now
-        one message, and it is translated.
-
-        **A notification, not a Repair.** The Repairs list is where defects go: it
-        stamped this with a severity and offered to ignore it, so an upgrade that
-        took nothing away arrived looking like a fault. The reason it was a Repair
-        was durability -- a plain notification dies with the process, and somebody
-        away when their panel upgraded would never have learned a device appeared.
-        `notices` supplies that durability directly, so the classification no
-        longer has to be paid for with a lie about severity.
-
-        Scheduled as a task because reading the translations is blocking file I/O
-        and the caller is the client's own synchronous callback fan-out. It races
-        the reload scheduled alongside it and is written to lose safely either
-        way; see `notices.async_restore`.
-        """
-        # Absent means flat, present means parent/child -- the migration guide's own
-        # detection rule.
-        #
-        # Guarding on the direction even though panel firmware does not roll back:
-        # once a panel is on v1.0 it stays there, so in the field this only ever fires
-        # one way. The reverse happens solely in the upgrade rehearsal, where the two
-        # simulators are swapped under a live client, and announcing a retirement
-        # there would be noise about a transition no user experiences.
-        if current is None:
-            return
-        text = await self.hass.async_add_executor_job(
-            read_translations, self.hass.config.language, _UPGRADE_NOTICE
-        )
-        async_raise(
-            self.hass,
-            self.config_entry,
-            _UPGRADE_NOTICE,
-            title=text.get("title") or _UPGRADE_FALLBACK["title"],
-            message=(text.get("body") or _UPGRADE_FALLBACK["body"]).format(
-                previous=previous or "flat", current=current
-            ),
-        )
+        self._async_schedule_reload()
 
     def _on_connection_change(self, connected: bool) -> None:
         """Handle a broker connection state edge from the MQTT client.
@@ -530,10 +507,22 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         self._mark_transport_dead(error)
 
     async def _on_snapshot_push(self, snapshot: SpanPanelSnapshot) -> None:
-        """Handle a pushed snapshot from MQTT streaming."""
+        """Handle a pushed snapshot from MQTT streaming.
+
+        A snapshot that carries, by new device ids, circuits this entry holds
+        under old ones is dropped before anything reads it, and the entry is
+        rebuilt (`_device_ids_changed`): no reconcile, no baseline moved,
+        nothing published, no post-update task, and nothing in the timeline.
+        """
+        if self._device_ids_changed(snapshot):
+            return
         self.timeline.record(_epoch_time(), snapshot)
         snapshot = self._named(snapshot)
         self._mark_panel_online()
+        # Before the snapshot is published: the current monitor and the panel
+        # topology judge circuits by the packages resolved against it, and neither
+        # may judge by one the rule has removed.
+        self._reconcile_package_ratings(snapshot)
         self._check_capability_change(snapshot)
         self._check_settability_change(snapshot)
         self._latest = snapshot
@@ -574,9 +563,31 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         return self.timeline.recent(source, circuit_id)
 
     async def async_shutdown(self) -> None:
-        """Shut down the coordinator and release resources."""
+        """Shut the coordinator down and release what it holds, once however often it is asked.
+
+        It is asked more than once on every path that ends an entry. Home
+        Assistant registers it with the entry's on-unload callbacks as the
+        coordinator is built (`DataUpdateCoordinator.__init__`), and the
+        entry's unload and a failed setup's teardown call it before those
+        callbacks run. The first call does the work and every later one
+        returns.
+
+        The base class's own shutdown is part of the work: it cancels the
+        scheduled refresh and shuts the refresh debouncer down, so nothing
+        refreshes a coordinator whose client is closed. So is the current
+        monitor's, so that whatever takes the coordinator down takes the monitor
+        with it.
+        """
+        if self._shut_down:
+            return
+        self._shut_down = True
+        await super().async_shutdown()
         if self._publisher is not None:
             self._publisher.async_shutdown()
+
+        if self.current_monitor is not None:
+            self.current_monitor.async_stop()
+
         if self._unregister_connection is not None:
             self._unregister_connection()
             self._unregister_connection = None
@@ -679,8 +690,12 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
 
         Findings of None means "not yet known", never "healthy" — reconciling
         against that would delete every issue and every dismissal with it.
+
+        Nothing is reconciled for an entry that has been removed: a coordinator
+        whose unload failed keeps running after it, and there is no entry left
+        to raise an issue for.
         """
-        if self._findings is None:
+        if self._findings is None or entry_removed(self.hass, self.config_entry):
             return
         async_sync_schema_issues(
             self.hass, self.config_entry, self._findings, self.entity_ids_by_field_path
@@ -778,7 +793,9 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         which looks like a settability change and costs one spurious reload per
         rebuild. It is a library item (3.1.1), not one this reader can settle --
         a partial snapshot is indistinguishable here from a real change -- and
-        the reload debounce is what keeps the cost to one.
+        the one reload an entry gets however often it is asked for
+        (`entry_reloads`) is what keeps the cost to one when the redelivered
+        field asks again.
         """
         current = self._read_settability(snapshot)
         if self._known_settability is None:
@@ -879,10 +896,9 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         self._clear_solar_migration_flag()
 
         if migrated_count > 0:
-            # Reload so platform re-registers entities with updated unique IDs
-            self.hass.async_create_task(
-                self.hass.config_entries.async_reload(self.config_entry.entry_id)
-            )
+            # Reload so the platforms register the entities under their new unique
+            # IDs. Requested like every other rebuild, so it starts after this update.
+            self.request_reload()
 
     def _remove_stale_solar_entities(self) -> None:
         """Remove v1 virtual solar entities that have no v2 PV equivalent."""
@@ -902,10 +918,15 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
                 entity_registry.async_remove(entry.entity_id)
 
     def _clear_solar_migration_flag(self) -> None:
-        """Clear the solar_migration_pending flag from config entry data."""
+        """Clear the solar_migration_pending flag from config entry data.
+
+        The flag is this coordinator's bookkeeping, read by nothing setup builds,
+        so clearing it asks for no reload. The migration asks for its own when it
+        moved an entity.
+        """
         updated_data = dict(self.config_entry.data)
         updated_data.pop("solar_migration_pending", None)
-        self.hass.config_entries.async_update_entry(self.config_entry, data=updated_data)
+        async_update_entry_data_applied(self.hass, self.config_entry, updated_data)
 
     # --- Post-update maintenance ---
 
@@ -940,20 +961,44 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
         # Handle reload request if one was made (e.g., name sync, capability change)
         if self._reload_requested:
             self._reload_requested = False
-            self.hass.async_create_task(self._async_reload_task())
+            self._async_schedule_reload()
+
+    def _reconcile_package_ratings(self, snapshot: SpanPanelSnapshot) -> None:
+        """Judge the stored package ratings against a snapshot, before anything reads it.
+
+        The manager reads the field metadata only while the service rating
+        declaration is still unknown, so the read is handed over rather than
+        made: once known, a snapshot costs no schema walk.
+        """
+        self.package_rating_manager.reconcile(snapshot, self._field_metadata)
+
+    def _field_metadata(self) -> Mapping[str, FieldMetadata] | None:
+        """Return the client's field metadata, None while it rebuilds."""
+        return self._client.field_metadata
 
     # --- Data update ---
 
     async def _async_update_data(self) -> SpanPanelSnapshot:
-        """Fetch data from the panel client."""
+        """Fetch data from the panel client.
+
+        A snapshot that carries, by new device ids, circuits this entry holds
+        under old ones is not read, and the entry is rebuilt
+        (`_device_ids_changed`); the data already held is returned, as the
+        offline branch returns it, so the entities keep their last values for
+        the seconds the reload takes.
+        """
         try:
             # Performance timing
             cycle_start = _epoch_time()
             self._last_tick_epoch = cycle_start
 
             fetch_start = _epoch_time()
-            snapshot = self._named(await self._client.get_snapshot())
+            snapshot = await self._client.get_snapshot()
             fetch_duration = _epoch_time() - fetch_start
+
+            if self._device_ids_changed(snapshot):
+                return self.data
+            snapshot = self._named(snapshot)
 
             cycle_total = _epoch_time() - cycle_start
             _LOGGER.debug(
@@ -971,6 +1016,8 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
             # operate. Both transports run it: the fallback poll is the only
             # path a panel with no live MQTT stream has.
             self._check_settability_change(snapshot)
+
+            self._reconcile_package_ratings(snapshot)
 
             await self._run_post_update_tasks(snapshot)
 
@@ -1015,20 +1062,3 @@ class SpanPanelCoordinator(DataUpdateCoordinator[SpanPanelSnapshot]):
             raise
         else:
             return snapshot
-
-    async def _async_reload_task(self) -> None:
-        """Task to handle integration reload with proper error handling."""
-        try:
-            _LOGGER.info("Reloading SPAN Panel integration")
-            # No `async_block_till_done` first: called from inside a task it waits
-            # for every other task, so two panels whose first updates land together
-            # each wait for the other's reload and neither ever runs.
-            await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-            _LOGGER.info("SPAN Panel integration reload completed successfully")
-
-        except ConfigEntryNotReady as err:
-            _LOGGER.warning("Config entry not ready during reload: %s", err)
-        except HomeAssistantError as err:
-            _LOGGER.error("Home Assistant error during reload: %s", err)
-        except Exception:
-            _LOGGER.exception("Unexpected error during reload")

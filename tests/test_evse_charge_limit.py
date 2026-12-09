@@ -42,7 +42,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from span_panel_api import SpanPanelSnapshot
 from span_panel_api.protocol import SchemaAdapter
 
@@ -51,8 +51,8 @@ from custom_components.span_panel.const import DOMAIN
 from custom_components.span_panel.curation import CurationOverlay
 from custom_components.span_panel.field_paths import (
     RESIDUAL_EXEMPT_PATHS,
-    DerivedReason,
     Producibility,
+    declared_field_paths,
     platform_descriptions,
 )
 from custom_components.span_panel.number import (
@@ -69,6 +69,7 @@ from .adapter_fixtures import (
 )
 from .captures_replay import HOMIE_PREFIX, replay
 from .factories import pv_binding_for
+from .helpers import add_through_platform, register_panel_device
 
 EVSE = "evse"
 EVSE_2 = "evse-2"
@@ -219,7 +220,9 @@ def _wire(device_id: str, topic: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _coordinator(snapshot: SpanPanelSnapshot, client: object | None = None) -> MagicMock:
+def _coordinator(
+    hass: HomeAssistant, snapshot: SpanPanelSnapshot, client: object | None = None
+) -> MagicMock:
     coordinator = MagicMock()
     coordinator.data = snapshot
     coordinator.panel_offline = False
@@ -227,16 +230,18 @@ def _coordinator(snapshot: SpanPanelSnapshot, client: object | None = None) -> M
     coordinator.last_update_success = True
     coordinator.unresolved_paths = frozenset()
     coordinator.client = MagicMock() if client is None else client
-    coordinator.config_entry = MockConfigEntry(
+    entry = MockConfigEntry(
         domain=DOMAIN,
         data={},
         options={},
         title="SPAN Panel",
         unique_id=snapshot.serial_number,
     )
-    coordinator.config_entry.runtime_data = SpanPanelRuntimeData(
+    entry.add_to_hass(hass)
+    coordinator.config_entry = entry
+    entry.runtime_data = SpanPanelRuntimeData(
         coordinator=coordinator,
-        panel_device_id="panel-device-id",
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
         curation=CurationOverlay.empty(),
         pv_binding=pv_binding_for(snapshot),
         setup_snapshot=snapshot,
@@ -254,7 +259,7 @@ async def _created(
     own call before it attempts the adopted ones, so that a device this
     integration models nothing for cannot cost the user a control it does model.
     """
-    coordinator = _coordinator(snapshot, client)
+    coordinator = _coordinator(hass, snapshot, client)
     async_add_entities = MagicMock()
 
     await async_setup_entry(hass, coordinator.config_entry, async_add_entities)
@@ -281,7 +286,20 @@ def _for(created: Sequence[SpanEvseNumber], tree: dict[str, dict[str, str]], dev
     return matches[0]
 
 
-def _refreshed(entity: SpanEvseNumber, snapshot: SpanPanelSnapshot | None) -> SpanEvseNumber:
+async def _added_for(
+    hass: HomeAssistant, created: Sequence[SpanEvseNumber], tree: dict[str, dict[str, str]], device_id: str
+) -> SpanEvseNumber:
+    """Return the number belonging to one charger, added through a real platform so it can be operated.
+
+    A charge-limit error names the charger by its device, which Core links only
+    as it adds the number.
+    """
+    entity = _for(created, tree, device_id)
+    await add_through_platform(hass, entity.coordinator.config_entry, "number", entity)
+    return entity
+
+
+def _refreshed(entity: SpanEvseNumber, snapshot: SpanPanelSnapshot) -> SpanEvseNumber:
     """Push a new snapshot through the coordinator update the way HA does."""
     entity.coordinator.data = snapshot
     entity.async_write_ha_state = MagicMock()
@@ -497,26 +515,9 @@ async def test_an_unpublished_ceiling_makes_the_control_unavailable(hass: HomeAs
     assert _for(created, tree, EVSE_2).available is True
 
 
-async def test_a_coordinator_with_no_snapshot_yet_takes_the_control_down(hass: HomeAssistant) -> None:
-    """A failed first refresh leaves `coordinator.data` unset.
-
-    Every other read here goes through the snapshot, so the entity has to answer
-    without one rather than raising inside a property Home Assistant polls.
-    """
-    tree = schema_one_tree()
-    created = await _created(hass, schema_one_snapshot(tree))
-    entity = _for(created, tree, EVSE)
-
-    _refreshed(entity, None)
-
-    assert entity.available is False
-    assert entity.native_value is None
-    assert entity.extra_state_attributes is None
-
-
 async def test_the_control_is_unavailable_while_the_panel_is_offline(hass: HomeAssistant) -> None:
     tree = schema_one_tree()
-    coordinator = _coordinator(schema_one_snapshot(tree))
+    coordinator = _coordinator(hass, schema_one_snapshot(tree))
     async_add_entities = MagicMock()
     await async_setup_entry(hass, coordinator.config_entry, async_add_entities)
     entity = _for(
@@ -807,7 +808,7 @@ async def test_the_write_reaches_the_wire_as_one_publish(hass: HomeAssistant) ->
     tree = schema_one_tree()
     client, bridge = _live_client()
     created = await _created(hass, schema_one_snapshot(tree), client)
-    entity = _for(created, tree, EVSE)
+    entity = await _added_for(hass, created, tree, EVSE)
     asked = _published(tree, EVSE, CEILING_TOPIC) - 8
 
     await entity.async_set_native_value(float(asked))
@@ -823,9 +824,10 @@ async def test_the_write_goes_to_the_charger_the_entity_belongs_to(hass: HomeAss
     tree = schema_one_tree()
     client, bridge = _live_client()
     created = await _created(hass, schema_one_snapshot(tree), client)
+    entity = await _added_for(hass, created, tree, EVSE_2)
     asked = _published(tree, EVSE_2, CEILING_TOPIC) - 8
 
-    await _for(created, tree, EVSE_2).async_set_native_value(float(asked))
+    await entity.async_set_native_value(float(asked))
 
     bridge.publish.assert_called_once_with(
         f"ebus/5/{EVSE_2}/config/user-max-charge-current/set", str(asked)
@@ -842,9 +844,10 @@ async def test_a_fractional_request_truncates_downward(hass: HomeAssistant) -> N
     tree = schema_one_tree()
     client, bridge = _live_client()
     created = await _created(hass, schema_one_snapshot(tree), client)
+    entity = await _added_for(hass, created, tree, EVSE)
     whole = _published(tree, EVSE, CEILING_TOPIC) - 8
 
-    await _for(created, tree, EVSE).async_set_native_value(whole + 0.7)
+    await entity.async_set_native_value(whole + 0.7)
 
     bridge.publish.assert_called_once_with(
         f"ebus/5/{EVSE}/config/user-max-charge-current/set", str(whole)
@@ -864,10 +867,11 @@ async def test_a_value_above_the_ceiling_is_refused_before_it_reaches_the_wire(
     tree = schema_one_tree()
     client, bridge = _live_client()
     created = await _created(hass, schema_one_snapshot(tree), client)
+    entity = await _added_for(hass, created, tree, EVSE)
     over = _published(tree, EVSE, CEILING_TOPIC) + 1
 
     with pytest.raises(HomeAssistantError) as raised:
-        await _for(created, tree, EVSE).async_set_native_value(float(over))
+        await entity.async_set_native_value(float(over))
 
     assert raised.value.translation_key == "evse_charge_limit_failed"
     bridge.publish.assert_not_called()
@@ -888,7 +892,7 @@ async def test_a_command_the_transport_never_handed_over_is_reported(
     client, bridge = _live_client()
     bridge.publish.return_value = None
     created = await _created(hass, schema_one_snapshot(tree), client)
-    entity = _for(created, tree, EVSE)
+    entity = await _added_for(hass, created, tree, EVSE)
     asked = _published(tree, EVSE, CEILING_TOPIC) - 8
 
     with pytest.raises(HomeAssistantError) as raised:
@@ -912,7 +916,7 @@ async def test_a_failure_names_the_charger_the_user_sees(hass: HomeAssistant) ->
     client, bridge = _live_client()
     bridge.publish.return_value = None
     created = await _created(hass, schema_one_snapshot(tree), client)
-    entity = _for(created, tree, EVSE)
+    entity = await _added_for(hass, created, tree, EVSE)
     asked = _published(tree, EVSE, CEILING_TOPIC) - 8
 
     with pytest.raises(HomeAssistantError) as raised:
@@ -922,7 +926,7 @@ async def test_a_failure_names_the_charger_the_user_sees(hass: HomeAssistant) ->
     assert placeholders is not None
     device_info = entity._attr_device_info
     assert device_info is not None
-    assert placeholders["charger"] == device_info["name"]
+    assert placeholders["charger"] == device_info.name
     assert placeholders["charger"] != entity._evse_id
 
 
@@ -949,24 +953,26 @@ async def test_the_range_home_assistant_checks_is_the_commissioned_one(hass: Hom
 # ---------------------------------------------------------------------------
 
 
-def test_the_description_names_its_source_field_and_why_it_is_exempt() -> None:
-    """Both `field_path` and `derived`, as a schema-conditional description must.
+def test_the_description_declares_its_source_field() -> None:
+    """A plain declaration, which the producible gate covers.
 
-    The only settable entity to carry the pair, and the Repair naming a dead
-    field has to be able to name this entity too.
+    The Repair naming a dead limit has to be able to name this entity, and the
+    entity has to go unavailable with it.
     """
     assert EVSE_CHARGE_CURRENT_LIMIT.field_path == FIELD_LIMIT
-    assert EVSE_CHARGE_CURRENT_LIMIT.derived is DerivedReason.SCHEMA_CONDITIONAL_FIELD
+    assert EVSE_CHARGE_CURRENT_LIMIT.derived is None
     assert EVSE_CHARGE_CURRENT_LIMIT in platform_descriptions()
+    assert FIELD_LIMIT in declared_field_paths()
 
 
-def test_every_field_this_control_reads_is_enumerated() -> None:
-    """Four reads, four annotations, each checked against the adapters elsewhere.
+def test_every_field_this_control_reads_is_accounted_for() -> None:
+    """Four reads: one declaration and three annotations, each checked against the adapter elsewhere.
 
-    The pair the panel publishes as readings carries a schema_1 metadata row; the
-    pair that describes a command carries none on either adapter.
+    The limit is the entity's reading and is declared. The ceiling is mapped but
+    is a bound rather than the reading, so validation is kept from it. The pair
+    that describes a command carries no row at all.
     """
-    assert RESIDUAL_EXEMPT_PATHS[FIELD_LIMIT] is Producibility.SCHEMA_1_ONLY
-    assert RESIDUAL_EXEMPT_PATHS[FIELD_CEILING] is Producibility.SCHEMA_1_ONLY
-    assert RESIDUAL_EXEMPT_PATHS[FIELD_TARGET] is Producibility.NEITHER
-    assert RESIDUAL_EXEMPT_PATHS[FIELD_SETTABLE] is Producibility.NEITHER
+    assert FIELD_LIMIT not in RESIDUAL_EXEMPT_PATHS
+    assert RESIDUAL_EXEMPT_PATHS[FIELD_CEILING] is Producibility.MAPPED_UNVALIDATED
+    assert RESIDUAL_EXEMPT_PATHS[FIELD_TARGET] is Producibility.UNMAPPED
+    assert RESIDUAL_EXEMPT_PATHS[FIELD_SETTABLE] is Producibility.UNMAPPED

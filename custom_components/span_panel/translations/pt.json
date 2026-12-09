@@ -1,17 +1,20 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Painel Span já configurado. Só é possível uma única configuração.",
+      "already_configured": "Este SPAN Panel já está configurado.",
       "cannot_connect": "Falha ao ligar ao Painel Span",
       "host_not_set": "Não foi definido nenhum endereço do painel; reinicie a configuração.",
-      "no_devices_found": "Não foram encontrados dispositivos na rede",
       "no_host": "Nenhum endereço de anfitrião foi fornecido pelo add-on.",
       "no_serial": "Não foi possível determinar o número de série do painel.",
+      "not_ipv4_address": "O painel foi descoberto num endereço que não é IPv4, e a descoberta só suporta endereços IPv4. Adicione o painel manualmente com o seu endereço IPv4 ou nome de anfitrião.",
+      "not_span_panel": "Nenhum painel SPAN com firmware v2 respondeu neste endereço. Verifique se o painel está ligado e acessível.",
+      "panel_firmware_flat": "Este painel usa o firmware spanos2, que publica o antigo esquema eBus plano. Atualize o firmware do painel e depois tente novamente.",
+      "reauth_failed": "Esse SPAN Panel já não está configurado, pelo que não havia nada para reautenticar.",
       "reauth_successful": "Autenticação bem-sucedida.",
-      "reconfigure_successful": "Anfitrião atualizado com sucesso.",
       "unique_id_mismatch": "O painel neste endereço tem um número de série diferente. Não é possível mudar para um painel diferente durante a reconfiguração.",
       "v1_not_supported": "O firmware v1 não é suportado. Atualize o firmware do seu painel para v2.",
-      "feed_no_circuits": "O painel a montante ainda não tem circuitos para escolher. Tente novamente quando estiver ligado."
+      "feed_no_circuits": "O painel a montante ainda não tem circuitos para escolher. Tente novamente quando estiver ligado.",
+      "no_devices_found": "Nenhum painel para adicionar: a conta SPAN não tem nenhum, ou nenhum foi escolhido."
     },
     "error": {
       "ca_leaf_mismatch": "O certificado que este painel serve não está assinado pela autoridade que publicou. Verifique se a porta HTTPS está correta e se nada está a intercetar a ligação, e tente novamente.",
@@ -22,7 +25,9 @@
       "fqdn_registration_failed": "Não foi possível registar o nome de domínio no painel ou o certificado TLS não foi atualizado a tempo.",
       "host_required": "O anfitrião é necessário",
       "https_port_is_plaintext": "A porta 80 é a porta HTTP sem cifra. Introduza a porta em que o painel serve TLS — 443 a menos que algo a tenha movido.",
+      "https_port_unreachable": "Não foi possível estabelecer uma ligação TLS na porta HTTPS {https_port}, pelo que não havia nenhum certificado para verificar face à autoridade que o painel publicou. Verifique se o painel serve TLS nessa porta — 443 a menos que algo a tenha movido — e tente novamente.",
       "invalid_auth": "Autenticação inválida",
+      "panel_firmware_flat": "Este painel usa o firmware spanos2, que publica o antigo esquema eBus plano. Atualize o firmware do painel e depois tente novamente.",
       "panel_not_ready": "O painel ainda não está pronto para registar o Home Assistant, normalmente porque ainda está a arrancar. Aguarde um momento e tente novamente.",
       "passphrase_unavailable": "O painel não consegue emitir credenciais porque a sua frase-passe ainda não está disponível. Isto não significa que tenha sido introduzida uma frase-passe incorreta. Aguarde alguns minutos e tente novamente.",
       "rate_limited": "O painel está a limitar as tentativas de registo. Tente novamente dentro de {retry_after} segundos.",
@@ -62,9 +67,9 @@
           "entity_naming_pattern": "Padrão de nomenclatura"
         },
         "data_description": {
-          "entity_naming_pattern": "Os nomes amigáveis usam as etiquetas dos circuitos do painel. Os nomes baseados em posições usam os números das posições dos disjuntores para IDs de entidade estáveis."
+          "entity_naming_pattern": "Ambas as opções constroem o ID de cada nova entidade uma única vez, quando é criada: os nomes de circuito a partir do nome do circuito na aplicação SPAN, os números de circuito a partir da posição do seu disjuntor. Os nomes apresentados seguem a aplicação SPAN em ambos os casos."
         },
-        "description": "Escolha como as entidades relacionadas com circuitos são nomeadas no Home Assistant.",
+        "description": "Escolha como são construídos os IDs de entidade das novas entidades de circuito.",
         "title": "Nomenclatura de entidades de circuito"
       },
       "choose_v2_auth": {
@@ -488,17 +493,38 @@
     "adopted_control_not_delivered": {
       "message": "A escrita de {property} em {device} não pôde ser entregue ao painel: {reason}. Foi recusada em vez de enfileirada, portanto o valor permanece inalterado e não mudará mais tarde."
     },
+    "package_ratings_not_published": {
+      "message": "O painel não publica uma capacidade de disjuntor para este circuito, por isso não é possível copiar capacidades da aplicação SPAN para ele."
+    },
+    "package_ratings_no_service_rating": {
+      "message": "O painel não publica uma capacidade de serviço, por isso as capacidades copiadas da aplicação SPAN não podem ser verificadas com ela."
+    },
+    "package_ratings_not_arrived": {
+      "message": "O painel não reportou a capacidade deste circuito, o seu espaço de disjuntor ou a sua capacidade de serviço, com os quais as capacidades copiadas são verificadas, por isso não podem ser verificadas."
+    },
+    "package_ratings_panel_describes_breakers": {
+      "message": "Este painel publica cada circuito de um disjuntor de várias cargas com a sua própria capacidade, e a monitorização de corrente avalia os circuitos que partilham um contador segundo essas capacidades, por isso não há capacidades a copiar da aplicação SPAN."
+    },
+    "package_ratings_spaces": {
+      "message": "Só é possível copiar capacidades da aplicação SPAN para um circuito que ocupa um ou dois espaços de disjuntor."
+    },
+    "package_ratings_not_two": {
+      "message": "Introduza ambas as capacidades pela ordem em que a aplicação SPAN as mostra, como [20, 30] para 20-30A, ou apenas a capacidade do painel para as limpar."
+    },
+    "package_ratings_first_not_panel": {
+      "message": "A primeira capacidade tem de ser os {panel_rating} A que o painel publica para este circuito. Introduza as capacidades pela ordem em que a aplicação SPAN as mostra."
+    },
+    "package_ratings_above_service_rating": {
+      "message": "As capacidades copiadas da aplicação SPAN somam mais do que a capacidade de serviço do painel, de {service_rating} A."
+    },
+    "package_ratings_circuit_unknown": {
+      "message": "Este painel não tem nenhum circuito com esse identificador."
+    },
     "circuit_priority_failed": {
       "message": "A alteração de prioridade para {circuit} foi recusada: {reason}. Nada foi enviado ao painel, portanto a prioridade permanece inalterada."
     },
     "circuit_priority_not_delivered": {
       "message": "A alteração de prioridade para {circuit} não pôde ser entregue ao painel: {reason}. Foi recusada em vez de enfileirada, portanto a prioridade permanece inalterada."
-    },
-    "circuit_setting_failed": {
-      "message": "A alteração de {setting} para {circuit} foi recusada: {reason}. A definição não mudou."
-    },
-    "circuit_setting_not_delivered": {
-      "message": "A alteração de {setting} para {circuit} não teve efeito: {reason}. O painel continua a indicar a definição anterior."
     },
     "circuit_relay_failed": {
       "message": "O comando do disjuntor para {circuit} foi recusado: {reason}. Nada foi enviado ao painel, portanto o disjuntor não mudou de posição."
@@ -567,13 +593,22 @@
       "message": "A entidade {entity_id} pertence a um SPAN Panel diferente da entrada de configuração {config_entry_id}. Omita config_entry_id ou indique o painel da própria entidade."
     },
     "monitoring_not_enabled": {
-      "message": "Nenhum painel SPAN com monitoramento de corrente ativado."
+      "message": "A monitorização de corrente está desativada neste SPAN Panel. Ative-a antes de alterar os seus limiares."
+    },
+    "monitoring_panel_not_loaded": {
+      "message": "O SPAN Panel não está carregado, por isso a sua monitorização de corrente, e as capacidades com que a avalia, não podem ser lidas nem alteradas."
+    },
+    "monitoring_panel_unknown": {
+      "message": "Nenhum SPAN Panel tem a entrada de configuração {config_entry_id}, por isso não há monitorização para ler nem alterar."
     },
     "panel_auth_failed": {
       "message": "A autenticação com o SPAN Panel falhou. Por favor, reautentique."
     },
     "panel_connection_failed": {
       "message": "Falha ao ligar ao SPAN Panel em {host}."
+    },
+    "panel_firmware_flat": {
+      "message": "O SPAN Panel {panel} usa o firmware spanos2, que publica o antigo esquema eBus plano; atualize o firmware do painel e este volta a ligar-se sozinho"
     },
     "panel_not_ready": {
       "message": "O SPAN Panel não está pronto. Verifique se o painel está online."
@@ -619,6 +654,12 @@
     },
     "unvalidated_hardware_no_model": {
       "message": "A versão de hardware {version} com um modelo desconhecido não foi validada com esta versão da integração."
+    },
+    "circuit_setting_failed": {
+      "message": "A alteração de {setting} para {circuit} foi recusada: {reason}. A definição não mudou."
+    },
+    "circuit_setting_not_delivered": {
+      "message": "A alteração de {setting} para {circuit} não teve efeito: {reason}. O painel continua a indicar a definição anterior."
     },
     "history_no_cloud_panels": {
       "message": "Não está carregado nenhum painel SPAN ligado através da nuvem da SPAN nem com uma conta SPAN associada. A exportação do histórico precisa de um dos dois."
@@ -738,8 +779,8 @@
     },
     "entity_naming_pattern": {
       "options": {
-        "circuit_numbers": "Números de Circuito (ex., span_panel_circuit_15_power)",
-        "friendly_names": "Nomes Amigáveis (ex., span_panel_cozinha_tomadas_power)"
+        "circuit_numbers": "Números de circuito (ex., span_panel_circuit_15_power)",
+        "friendly_names": "Nomes de circuito (ex., span_panel_cozinha_tomadas_power)"
       }
     },
     "history_resolution": {
@@ -763,7 +804,7 @@
       "fields": {
         "circuit_id": {
           "name": "Circuito",
-          "description": "A entidade do sensor de potência do circuito."
+          "description": "O circuito: o seu sensor de corrente, qualquer outra das suas entidades ou o seu identificador de circuito."
         },
         "continuous_threshold_pct": {
           "name": "Limiar contínuo (%)",
@@ -797,7 +838,39 @@
       "fields": {
         "circuit_id": {
           "name": "Circuito",
-          "description": "A entidade do sensor de potência do circuito."
+          "description": "O circuito: o seu sensor de corrente, qualquer outra das suas entidades ou o seu identificador de circuito."
+        },
+        "config_entry_id": {
+          "name": "Entrada de configuração",
+          "description": "Id de entrada de configuração opcional. Necessário apenas quando há mais de um painel SPAN configurado."
+        }
+      }
+    },
+    "set_circuit_package_ratings": {
+      "name": "Definir capacidades do pacote do circuito",
+      "description": "Copiar da aplicação SPAN as capacidades de um disjuntor tandem, pela ordem em que as mostra (20-30A é [20, 30]), para que a monitorização de corrente avalie o espaço do circuito pelos dois disjuntores em conjunto. A primeira tem de ser a capacidade que o painel publica para o circuito, e apenas a capacidade do painel limpa-as. O sensor de capacidade do disjuntor continua a mostrar a capacidade do painel. Só é oferecido para um circuito que ocupa um ou dois espaços de disjuntor, com os dois disjuntores em conjunto não acima da capacidade de serviço do painel, e não num painel que publica cada circuito de um disjuntor de várias cargas com a sua própria capacidade. Uma cópia para um circuito que ocupa dois espaços é guardada mas não aplicada, porque o painel indica apenas a média das duas fases desse circuito, o que pode ocultar uma fase sobrecarregada.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuito",
+          "description": "O circuito: o seu sensor de corrente, qualquer outra das suas entidades ou o seu identificador de circuito."
+        },
+        "package_ratings_a": {
+          "name": "Capacidades do pacote (A)",
+          "description": "As capacidades dos disjuntores tal como a aplicação SPAN mostra este circuito, da primeira à última, em amperes inteiros: [20, 30] para 20-30A. A primeira é a capacidade que o painel publica. Um circuito que ocupa um ou dois espaços de disjuntor aceita uma cópia; a de um circuito que ocupa dois espaços é guardada mas não aplicada, porque o painel indica apenas a média das suas duas fases."
+        },
+        "config_entry_id": {
+          "name": "Entrada de configuração",
+          "description": "Id de entrada de configuração opcional. Necessário apenas quando há mais de um painel SPAN configurado."
+        }
+      }
+    },
+    "clear_circuit_package_ratings": {
+      "name": "Limpar capacidades do pacote do circuito",
+      "description": "Remover as capacidades copiadas da aplicação SPAN para um circuito, para que a monitorização de corrente o avalie pela capacidade de disjuntor publicada pelo painel.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuito",
+          "description": "O circuito: o seu sensor de corrente, qualquer outra das suas entidades ou o seu identificador de circuito."
         },
         "config_entry_id": {
           "name": "Entrada de configuração",
@@ -1085,7 +1158,8 @@
         "abort": {
           "entry_gone": "Esse SPAN Panel já não está configurado.",
           "ca_unreadable": "Não foi possível ler a autoridade de certificação do painel. Verifique se o painel está acessível e tente novamente.",
-          "ca_leaf_mismatch": "O certificado que este painel serve não está assinado pela autoridade que publicou, pelo que essa autoridade não foi proposta para aceitação e nada foi alterado. Verifique se a porta HTTPS está correta e se nada está a intercetar a ligação, e tente novamente."
+          "ca_leaf_mismatch": "O certificado que este painel serve não está assinado pela autoridade que publicou, pelo que essa autoridade não foi proposta para aceitação e nada foi alterado. Verifique se a porta HTTPS está correta e se nada está a intercetar a ligação, e tente novamente.",
+          "broker_port_unreachable": "Não foi possível estabelecer uma ligação TLS na porta {broker_port} do broker do painel, pelo que a autoridade que publicou não pôde ser verificada face ao certificado que serve; essa autoridade não foi proposta para aceitação e nada foi alterado. Verifique se o painel está acessível e ligado e tente novamente."
         }
       }
     },
@@ -1101,7 +1175,8 @@
         "abort": {
           "entry_gone": "Esse SPAN Panel já não está configurado.",
           "ca_unreadable": "Não foi possível ler a autoridade de certificação do painel. Verifique se o painel está acessível e tente novamente.",
-          "ca_leaf_mismatch": "O certificado que este painel serve não está assinado pela autoridade que publicou, pelo que essa autoridade não lhe foi oferecida para aceitar e nada foi alterado. Verifique se a porta HTTPS está correta e se nada está a intercetar a ligação, e tente novamente."
+          "ca_leaf_mismatch": "O certificado que este painel serve não está assinado pela autoridade que publicou, pelo que essa autoridade não lhe foi oferecida para aceitar e nada foi alterado. Verifique se a porta HTTPS está correta e se nada está a intercetar a ligação, e tente novamente.",
+          "broker_port_unreachable": "Não foi possível estabelecer uma ligação TLS na porta {broker_port} do broker do painel, pelo que a autoridade que publicou não pôde ser verificada face ao certificado que serve; essa autoridade não foi proposta para aceitação e nada foi alterado. Verifique se o painel está acessível e ligado e tente novamente."
         }
       }
     },
@@ -1124,6 +1199,18 @@
     "unvalidated_hardware_no_model": {
       "title": "Hardware do SPAN Panel não validado com esta versão",
       "description": "A versão de hardware {version} com um modelo desconhecido não foi validada com esta versão da integração. A configuração foi interrompida e nenhuma entidade é criada para este painel."
+    },
+    "panel_firmware_flat": {
+      "title": "O firmware do SPAN Panel precisa de uma atualização",
+      "description": "{panel} usa o firmware spanos2, que publica o antigo esquema eBus plano que esta integração já não suporta. Atualize o firmware do painel; depois de atualizado, o painel volta a ligar-se sozinho."
+    },
+    "circuit_devices_converted": {
+      "title": "Os circuitos do SPAN Panel têm agora os seus próprios dispositivos",
+      "description": "Cada circuito de {panel} é agora um dispositivo próprio sob o painel, com o nome que o circuito tem na aplicação SPAN, e as suas entidades têm o nome daquilo que medem, como Power. Nenhum ID de entidade mudou, pelo que as automações, os scripts e os painéis de controlo que usam IDs de entidade continuam a funcionar.\n\n**Nomes apresentados que mudaram:**\n\n{renamed}\n\n**Áreas movidas para o dispositivo do circuito**, pelo que as entidades de um circuito partilham agora uma única área:\n\n{area_changes}\n\n**Circuitos cujas áreas ficaram como estavam**, porque o interruptor do seu disjuntor não tem área. As suas entidades aparecem sem o nome do circuito. Para o repor, defina uma área no dispositivo do circuito e remova as áreas próprias das entidades, sabendo que o interruptor do disjuntor passa então a estar também nessa área, onde um desligar de toda a área o alcança.\n\n{circuits_left_in_areas}\n\nOs modelos que leem o dispositivo de uma entidade, como `device_name` ou `device_entities`, veem agora o dispositivo do circuito em vez do painel. Ignore este aviso depois de o ler."
+    },
+    "breaker_switch_in_area": {
+      "title": "Um interruptor de disjuntor do SPAN Panel passou a estar numa área",
+      "description": "{switch} é um novo interruptor de disjuntor num circuito cujo dispositivo está em {area}, pelo que o interruptor também está em {area}. Uma ação sobre toda a área, como desligar tudo em {area}, desliga agora este disjuntor. Para o manter fora dessas ações, dê ao interruptor uma área própria diferente ou remova a área do dispositivo do seu circuito. Ignore este aviso depois de o ler."
     },
     "cloud_fields_unavailable": {
       "title": "Não disponível pela nuvem da SPAN",

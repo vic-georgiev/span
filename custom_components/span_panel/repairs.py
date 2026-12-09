@@ -13,6 +13,7 @@ import logging
 from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
+import probatio as vol
 from span_panel_api import ca_fingerprint
 from span_panel_api.exceptions import (
     SpanPanelAPIError,
@@ -20,13 +21,12 @@ from span_panel_api.exceptions import (
     SpanPanelTimeoutError,
     SpanPanelValidationError,
 )
-import voluptuous as vol
 
-from .ca_repairs import CA_CHANGED_ISSUE_PREFIX, CA_UNUSABLE_ISSUE_PREFIX
 from .config_flow_validation import (
+    LeafVerdict,
     as_port,
-    async_ca_signs_panel_leaf,
     async_fetch_panel_ca,
+    async_panel_leaf_host,
     pem_fingerprint_or_reason,
 )
 from .const import (
@@ -37,6 +37,8 @@ from .const import (
     DOMAIN,
     PANEL_CA_PENDING,
 )
+from .entry_issues import EntryIssue
+from .entry_reloads import async_request_reload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,8 +87,11 @@ class PanelCAChangedRepairFlow(RepairsFlow):
                 ca_fingerprint(self._ca_pem),
             )
             # The issue is cleared by the fix flow completing; the reload is what
-            # puts the new anchor into a live transport.
-            await self.hass.config_entries.async_reload(entry.entry_id)
+            # puts the new anchor into a live transport. Asked for rather than
+            # awaited, so it starts after the flow has finished and the issue is
+            # gone: an issue that reload raises again then stands, where an awaited
+            # one was deleted straight after.
+            async_request_reload(self.hass, entry.entry_id)
             return self.async_create_entry(data={})
 
         host = str(entry.data.get(CONF_HOST, ""))
@@ -117,7 +122,28 @@ class PanelCAChangedRepairFlow(RepairsFlow):
         # anchors and the one this repair exists to restore. Verifying somewhere
         # else would be answering a question nobody asked.
         mqtts_port = as_port(entry.data.get(CONF_EBUS_BROKER_PORT), DEFAULT_MQTTS_PORT)
-        if not await async_ca_signs_panel_leaf(self.hass, host, mqtts_port, ca_pem):
+        choice = await async_panel_leaf_host(self.hass, host, mqtts_port, ca_pem)
+        if choice.verdict is LeafVerdict.UNREACHABLE:
+            # No certificate was presented, so none failed: this is a broker
+            # port that no TLS connection could be made to, not a CA that signs
+            # nothing the panel serves, and saying otherwise would accuse the
+            # network of interception over a port that is down or not TLS.
+            _LOGGER.warning(
+                "No TLS connection could be made to SPAN panel %s's broker at %s:%s, so the "
+                "CA it published (SHA-256 %s) could not be checked against the certificate "
+                "it serves and has not been offered. The pin in place is SHA-256 %s and has "
+                "not been touched",
+                entry.title,
+                host,
+                mqtts_port,
+                fingerprint,
+                pem_fingerprint_or_reason(entry.data.get(CONF_PANEL_CA_PEM)),
+            )
+            return self.async_abort(
+                reason="broker_port_unreachable",
+                description_placeholders={"broker_port": str(mqtts_port)},
+            )
+        if choice.verdict is not LeafVerdict.TRUSTED:
             _LOGGER.warning(
                 "SPAN panel %s published a CA (SHA-256 %s) that does not sign the "
                 "certificate served by its broker at %s:%s; refusing to offer it. The "
@@ -147,15 +173,15 @@ async def async_create_fix_flow(
     data: dict[str, str | int | float | None] | None,
 ) -> RepairsFlow:
     """Return the flow that fixes `issue_id`."""
-    if issue_id.startswith(CA_CHANGED_ISSUE_PREFIX):
-        entry_id = issue_id.removeprefix(CA_CHANGED_ISSUE_PREFIX)
+    if issue_id.startswith(EntryIssue.CA_CHANGED):
+        entry_id = issue_id.removeprefix(EntryIssue.CA_CHANGED)
         return PanelCAChangedRepairFlow(entry_id)
-    if issue_id.startswith(CA_UNUSABLE_ISSUE_PREFIX):
+    if issue_id.startswith(EntryIssue.CA_UNUSABLE):
         # The same flow on purpose: an unreadable stored anchor and a rotated CA
         # end in the same place — fetch what the panel advertises, check it
         # signs the panel's own certificate, and pin it only on a person's
         # explicit acceptance of the fingerprint. Only the story the issue tells
         # differs, and that lives in its own translation.
-        entry_id = issue_id.removeprefix(CA_UNUSABLE_ISSUE_PREFIX)
+        entry_id = issue_id.removeprefix(EntryIssue.CA_UNUSABLE)
         return PanelCAChangedRepairFlow(entry_id)
     raise ValueError(f"{DOMAIN} raised no fixable issue with id {issue_id}")

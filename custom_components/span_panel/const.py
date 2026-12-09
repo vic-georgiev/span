@@ -121,7 +121,6 @@ NEW_INSTALL_ENERGY_DIP_COMPENSATION = True
 """The config flow's starting choice for a new install, which it stores."""
 
 # Current monitoring configuration
-ENABLE_CURRENT_MONITORING = "enable_current_monitoring"
 DEFAULT_CONTINUOUS_THRESHOLD_PCT = 80
 DEFAULT_SPIKE_THRESHOLD_PCT = 100
 DEFAULT_WINDOW_DURATION_M = 15
@@ -139,6 +138,11 @@ NOTIFICATION_PRIORITIES: Final[tuple[str, ...]] = (
     "critical",
 )
 EVENT_CURRENT_ALERT = "span_panel_current_alert"
+
+# Fired whenever a circuit's package ratings, or what they are judged as, change,
+# so a card can re-fetch the ratings it shows. Carries `config_entry_id` and
+# `circuit_ids`.
+EVENT_PACKAGE_RATINGS_CHANGED = "span_panel_package_ratings_changed"
 
 # Fired alongside a schema Repair so an automation can react without polling
 # the issue registry. Same bus-event shape as the current alert above.
@@ -158,8 +162,8 @@ MAINS_LEGS: Final[tuple[str, ...]] = (
 )
 
 # Panel sidebar settings (domain-level, shared across config entries)
-PANEL_SHOW_SIDEBAR = "show_panel"
-PANEL_ADMIN_ONLY = "panel_admin_only"
+PANEL_SHOW_SIDEBAR: Final = "show_panel"
+PANEL_ADMIN_ONLY: Final = "panel_admin_only"
 
 DEFAULT_SNAPSHOT_INTERVAL: Final[float] = 5.0
 

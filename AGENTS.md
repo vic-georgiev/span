@@ -85,15 +85,17 @@ It creates `../span-<name>` beside the primary checkout from a freshly fetched `
 All services registered by this integration MUST conform to the following requirements. These align with Home Assistant core's service architecture and ensure
 consistent behavior, proper UI rendering, and correct error handling.
 
-### 1. Voluptuous Schema Validation
+### 1. Schema Validation with probatio
 
-Every service MUST have a `vol.Schema` passed to `hass.services.async_register`. Use `vol.Required` for mandatory fields and `vol.Optional` for optional ones.
-Apply range/type validators (`vol.All`, `vol.Range`, `vol.Coerce`, `vol.In`) to constrain inputs at the schema level — do not defer validation to the handler.
+Every service MUST have a `vol.Schema` passed at registration, to `hass.services.async_register` or to the helper rule 8 names, where `vol` is `probatio`, Home
+Assistant's schema library (`import probatio as vol`). Use `vol.Required` for mandatory fields and `vol.Optional` for optional ones. Apply range/type validators
+(`vol.All`, `vol.Range`, `vol.Coerce`, `vol.In`) to constrain inputs at the schema level — do not defer validation to the handler.
 
 ### 2. services.yaml Field Definitions
 
-Every service MUST have a corresponding entry in `services.yaml`. Each field MUST include a `selector` that matches its voluptuous type so the HA UI can render
-the correct input widget. Required fields MUST be marked with `required: true`. Parameterless services still need an entry (the service name with no body).
+Every service MUST have a corresponding entry in `services.yaml`. Each field MUST include a `selector` that matches its type in the schema so the HA UI can
+render the correct input widget. Required fields MUST be marked with `required: true`. Parameterless services still need an entry (the service name with no
+body).
 
 ### 3. strings.json Translations
 
@@ -108,6 +110,9 @@ Every service MUST have translations in `strings.json` under the `"services"` ke
 
 Service handlers MUST raise `ServiceValidationError` (not generic exceptions) for user-facing errors such as missing config entries or disabled features. Always
 include `translation_domain=DOMAIN` and a `translation_key` so HA can localize the error message.
+
+The refusal of a non-administrator under rule 8 is Core's `Unauthorized`, raised by Core's wrapper before the handler runs. It is Home Assistant's standard
+refusal for an admin service, which the REST API answers with a 401, so it is not replaced with a `ServiceValidationError`.
 
 ### 5. Response Declaration
 
@@ -125,3 +130,21 @@ is whatever the owning integration put there.
 
 Services are registered once per HA instance in `async_setup` (not per config entry). Handlers that need entry-specific data iterate
 `hass.config_entries.async_loaded_entries(DOMAIN)` to find the relevant entry.
+
+### 8. Administrator-only Monitoring Writes
+
+A service that changes current monitoring — its settings, a point's thresholds, the ratings it judges against, the notifications it sends — MUST be registered
+with `_async_register_monitoring_write` in `services.py`. That applies Home Assistant's admin-service rule (`async_register_admin_service`): a logged-in user
+who is not an administrator is refused, and a call with no user, from an automation, goes through. The rule holds in every control mode.
+
+Reads stay open to every user, and so do the favorites and graph-horizon writes. `rotate_credentials` keeps its own stricter check, which refuses a call with no
+user as well.
+
+`tests/test_service_admin_rule.py` names every registered service under one of these rules and fails on a service it does not name. Add a new service there,
+under the rule it follows, in the same change that registers it.
+
+## WebSocket Command Access
+
+`span_panel/panel_topology` answers every logged-in user, and the adopted commands take `@websocket_api.require_admin`. `tests/test_websocket_admin_rule.py`
+names every registered command under one of these rules and fails on a command it does not name. Add a new command there, under the rule it follows, in the same
+change that registers it.

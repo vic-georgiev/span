@@ -1,6 +1,7 @@
 """Pure ID construction and suffix mapping functions for Span Panel integration.
 
-This module contains functions that build unique IDs and map suffixes.
+This module contains functions that build unique IDs and map suffixes, and
+the device identifier of each circuit's own device.
 It has NO dependency on Home Assistant, coordinator, or entity registry --
 only logging and span_panel_api types.
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 import logging
+from typing import Final
 
 from span_panel_api import SpanPanelSnapshot
 
@@ -222,6 +224,9 @@ def match_circuit_id(unique_id: str, circuit_ids: Collection[str]) -> str | None
 
     Skipping the prefix means a serial can never be read as a circuit id. Ids
     without the prefix are searched whole.
+
+    The device-id migration does not match ids it re-keys: it builds every old
+    one with `circuit_entity_unique_ids`, from the circuit's old id.
     """
     if not circuit_ids:
         return None
@@ -364,6 +369,50 @@ def build_evse_unique_id(serial: str, evse_id: str, description_key: str) -> str
     return f"span_{serial}_evse_{evse_id}_{description_key}"
 
 
+def build_load_setting_unique_id(serial: str, circuit_id: str, setting_key: str) -> str:
+    """Build unique ID for a circuit's load setting written through SPAN's cloud (pure function).
+
+    `setting_key` is `always_on` or `powerup_rank` (`load_settings`).
+
+    Returns:
+        Unique ID like "span_{serial}_{circuit_id}_{setting_key}"
+
+    """
+    return f"span_{serial}_{circuit_id}_{setting_key}"
+
+
+LOAD_SETTINGS: Final = (("switch", "always_on"), ("number", "powerup_rank"))
+"""Each load-setting entity a circuit can have, by domain and setting key."""
+
+
+def circuit_entity_unique_ids(serial: str, circuit_id: str) -> dict[tuple[str, str], str]:
+    """Return every unique id built for one circuit's own entities, by domain and key.
+
+    The circuit's sensors over every key of `CIRCUIT_SUFFIX_MAPPING`, whether or
+    not a sensor is still built from it, then its breaker switch, its priority
+    select, and the always-on switch and PowerUp rank number a linked SPAN
+    account adds: the builders the platforms create with, so a row any
+    release registered for the circuit is among these. The mapping is closed
+    (`tests/test_suffix_mappings_are_closed.py`), so the set is too. A charger's
+    feed circuit's sensors, on the charger's device, are the same sensors.
+
+    For the device-id migration, which asks for a circuit's old id and its new
+    one and pairs the two answers key by key. No unique id is ever parsed to
+    find the circuit it names.
+    """
+    unique_ids = {
+        ("sensor", description_key): build_circuit_unique_id(serial, circuit_id, description_key)
+        for description_key in CIRCUIT_SUFFIX_MAPPING
+    }
+    unique_ids["switch", "relay"] = build_switch_unique_id(serial, circuit_id)
+    unique_ids["select", "priority"] = build_select_unique_id(serial, circuit_id)
+    for domain, setting_key in LOAD_SETTINGS:
+        unique_ids[domain, setting_key] = build_load_setting_unique_id(
+            serial, circuit_id, setting_key
+        )
+    return unique_ids
+
+
 def build_pv_inverter_unique_id(serial: str, inverter_key: str, description_key: str) -> str:
     """Build unique ID for one inverter's entities on a multi-inverter panel (pure function).
 
@@ -408,7 +457,7 @@ def construct_circuit_unique_id(
         Unique ID like "span_{serial}_{circuit_id}_{consistent_suffix}"
 
     Examples:
-        span_abc123_0dad2f16cd514812ae1807b0457d473e_power
+        span_abc123_aaaaaaaaaaaaaaaaaaaaaaaaaaaa0001_power
         span_abc123_circuit_15_energy_produced
 
     """
@@ -445,7 +494,7 @@ def construct_switch_unique_id(snapshot: SpanPanelSnapshot, circuit_id: str) -> 
         Unique ID like "span_{serial}_relay_{circuit_id}"
 
     Examples:
-        span_abc123_relay_0dad2f16cd514812ae1807b0457d473e
+        span_abc123_relay_aaaaaaaaaaaaaaaaaaaaaaaaaaaa0001
 
     """
     return build_switch_unique_id(snapshot.serial_number, circuit_id)
@@ -484,3 +533,49 @@ def construct_select_unique_id(snapshot: SpanPanelSnapshot, select_id: str) -> s
 
     """
     return build_select_unique_id(snapshot.serial_number, select_id)
+
+
+# ---------------------------------------------------------------------------
+# Device identifiers. A device identifier keys a device in the device registry,
+# as a unique ID keys an entity in the entity registry, and the same rule holds:
+# a changed return string here orphans every live device it named.
+# ---------------------------------------------------------------------------
+
+
+CIRCUIT_DEVICE_TOKEN: Final = "circuit"
+"""The infix marking a device identifier as a circuit's own: `{panel serial}_circuit_{circuit id}`.
+
+Clear of every token `util.classify_sub_device_identifier` reserves (`_adopted_`,
+`_evse_`, `_pv_`, and the endings `_bess`, `_mid` and `_pv`), so the token
+never makes a circuit's device read as a sub-device. Changing it re-creates
+every circuit device without the name and area a user gave it.
+"""
+
+
+def build_circuit_device_identifier(serial: str, circuit_id: str) -> str:
+    """Build the device registry identifier of a circuit's own device (pure function).
+
+    Returns: "{serial}_circuit_{circuit_id}"
+
+    `serial` is the panel's serial unchanged, as the panel device's own
+    identifier carries it, and never lower-cased as `build_circuit_unique_id`
+    lower-cases it. `circuit_id` is the snapshot's circuit key, taken whole and
+    never reshaped. Read back by `circuit_id_from_device_identifier`.
+    """
+    return f"{serial}_{CIRCUIT_DEVICE_TOKEN}_{circuit_id}"
+
+
+def circuit_id_from_device_identifier(serial: str, identifier: str) -> str | None:
+    """Return the circuit id a device identifier names on this panel, or None.
+
+    The reading end of `build_circuit_device_identifier`. It answers only for an
+    identifier of exactly the form `{serial}_circuit_{circuit id}`, with `serial`
+    spelled as given and a non-empty id, and returns the id whole, whatever it
+    contains. It never infers a circuit from an identifier's shape, so another
+    panel's circuit device, the panel's own device and every sub-device all
+    answer None, even where a sub-device's key is a circuit's id.
+    """
+    prefix = f"{serial}_{CIRCUIT_DEVICE_TOKEN}_"
+    if not identifier.startswith(prefix):
+        return None
+    return identifier[len(prefix) :] or None

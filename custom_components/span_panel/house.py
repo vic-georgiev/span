@@ -403,6 +403,11 @@ class SpanFeedCheckSensor(SpanPanelEntity, SensorEntity):
         self.async_on_remove(self._stop_following)
 
     @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Change the id in place (`SpanPanelEntity`): the upstream listener is not keyed on it."""
+        super().async_entity_id_changed(old_entity_id)
+
+    @callback
     def _handle_coordinator_update(self) -> None:
         self._fed_updated_at = time.monotonic()
         self._follow_upstream()

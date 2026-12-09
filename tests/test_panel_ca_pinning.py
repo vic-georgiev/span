@@ -10,16 +10,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from span_panel_api import PassphraseRotation
 from span_panel_api.exceptions import SpanPanelCAChangedError, SpanPanelConnectionError
 
-from custom_components.span_panel import _async_pinned_ca, async_migrate_entry
+from custom_components.span_panel import (
+    SpanPanelRuntimeData,
+    _async_pinned_ca,
+    async_migrate_entry,
+)
 from custom_components.span_panel.ca_repairs import (
     async_clear_ca_changed,
     async_raise_ca_changed,
     ca_changed_issue_id,
 )
+from custom_components.span_panel.config_flow_validation import LeafVerdict, PanelLeafHost
 from custom_components.span_panel.const import (
     CONF_API_VERSION,
     CONF_HTTP_PORT,
@@ -34,6 +39,7 @@ from custom_components.span_panel.sensor_circuit import SpanCircuitPowerSensor
 from custom_components.span_panel.sensor_definitions import CIRCUIT_SENSORS
 
 from .factories import SpanCircuitSnapshotFactory, SpanPanelSnapshotFactory, pv_binding_for
+from .helpers import register_panel_device
 
 PEM = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
 OTHER_PEM = "-----BEGIN CERTIFICATE-----\nb3RoZXI=\n-----END CERTIFICATE-----\n"
@@ -147,11 +153,7 @@ async def test_v7_flags_a_v2_entry_for_ca_acquisition(hass: HomeAssistant) -> No
     )
     entry.add_to_hass(hass)
 
-    with patch(
-        "custom_components.span_panel.migrations.async_migrate_entry",
-        wraps=async_migrate_entry,
-    ):
-        assert await async_migrate_entry(hass, entry) is True
+    await async_migrate_entry(hass, entry)
 
     assert entry.data[PANEL_CA_PENDING] is True
     # No PEM: the migration does no I/O at all.
@@ -172,7 +174,7 @@ async def test_non_v2_entries_are_never_flagged(hass: HomeAssistant, api_version
     )
     entry.add_to_hass(hass)
 
-    assert await async_migrate_entry(hass, entry) is True
+    await async_migrate_entry(hass, entry)
 
     assert PANEL_CA_PENDING not in entry.data
 
@@ -231,8 +233,8 @@ async def test_the_fix_flow_re_pins_only_on_an_explicit_confirmation(
         # Stood down here and exercised for real in `test_panel_ca_pinning_tls`;
         # this test is about what an explicit confirmation does and does not do.
         patch(
-            "custom_components.span_panel.repairs.async_ca_signs_panel_leaf",
-            new=AsyncMock(return_value=True),
+            "custom_components.span_panel.repairs.async_panel_leaf_host",
+            new=AsyncMock(return_value=PanelLeafHost("192.168.1.100", LeafVerdict.TRUSTED)),
         ),
     ):
         shown = await flow.async_step_init()
@@ -248,6 +250,10 @@ async def test_the_fix_flow_re_pins_only_on_an_explicit_confirmation(
 
     with patch.object(hass.config_entries, "async_reload", new=AsyncMock()) as reload:
         done = await flow.async_step_confirm({})
+        # Asked for, and started only once the flow has finished and its issue
+        # is gone, so an issue the reload raises again stands.
+        reload.assert_not_awaited()
+        await hass.async_block_till_done()
 
     assert done["type"] == "create_entry"
     assert entry.data[CONF_PANEL_CA_PEM] == OTHER_PEM
@@ -298,6 +304,14 @@ def _panel_reading_1200_watts(
     coordinator = SpanPanelCoordinator(hass, client, entry)
     # A previous good snapshot, which the ordinary offline path would keep serving.
     coordinator.data = snapshot
+    # The circuit's device names the panel's as its parent.
+    entry.runtime_data = SpanPanelRuntimeData(
+        coordinator=coordinator,
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
+        curation=CurationOverlay.empty(),
+        pv_binding=pv_binding_for(snapshot),
+        setup_snapshot=snapshot,
+    )
 
     power = next(desc for desc in CIRCUIT_SENSORS if desc.key == "circuit_power")
     return coordinator, SpanCircuitPowerSensor(coordinator, power, snapshot, "c1")
@@ -425,7 +439,7 @@ async def test_a_held_hardware_reading_and_a_control_go_with_the_transport(
     door = SpanPanelBinarySensor(
         coordinator, next(desc for desc in BINARY_SENSORS if desc.key == SYSTEM_DOOR_STATE)
     )
-    relay = SpanPanelCircuitsSwitch(coordinator, "c1", "SPAN Panel")
+    relay = SpanPanelCircuitsSwitch(coordinator, coordinator.data, "c1", "SPAN Panel")
     assert door.available is True
     assert relay.available is True
 
@@ -554,12 +568,9 @@ async def test_rotation_goes_over_the_pin_when_the_entry_has_one(
     """Fresh secrets over unverified HTTP would undo the pin where it matters most."""
     from homeassistant.config_entries import ConfigEntryState
     from homeassistant.core import Context
-    from pytest_homeassistant_custom_component.common import MockUser
+    from pytest_homeassistant.common import MockUser
 
-    from custom_components.span_panel import (
-        SpanPanelRuntimeData,
-        _async_register_credential_services,
-    )
+    from custom_components.span_panel import _async_register_credential_services
     from custom_components.span_panel.const import CONF_EBUS_BROKER_PASSWORD
 
     entry = _entry(
@@ -567,12 +578,13 @@ async def test_rotation_goes_over_the_pin_when_the_entry_has_one(
         **{CONF_PANEL_CA_PEM: PEM, CONF_EBUS_BROKER_PASSWORD: "old", CONF_HTTP_PORT: 8080},
     )
     entry.mock_state(hass, ConfigEntryState.LOADED)
+    snapshot = SpanPanelSnapshotFactory.create()
     entry.runtime_data = SpanPanelRuntimeData(
         coordinator=MagicMock(),
-        panel_device_id="panel-device-id",
+        panel_device_id=register_panel_device(hass, entry, snapshot.serial_number),
         curation=CurationOverlay.empty(),
-        pv_binding=pv_binding_for(SpanPanelSnapshotFactory.create()),
-        setup_snapshot=SpanPanelSnapshotFactory.create(),
+        pv_binding=pv_binding_for(snapshot),
+        setup_snapshot=snapshot,
     )
     _async_register_credential_services(hass)
 

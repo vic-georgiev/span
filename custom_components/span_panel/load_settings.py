@@ -36,6 +36,7 @@ from .control_gate import ControlGate
 from .coordinator import SpanPanelCoordinator
 from .entity import SpanPanelEntity
 from .helpers import construct_circuit_label
+from .id_builder import build_load_setting_unique_id
 from .runtime import loaded_runtime_data
 
 # The highest rank offered. Ranks only order circuits, so any ceiling above the
@@ -90,7 +91,9 @@ class _CircuitLoadSetting(SpanPanelEntity):
         snapshot: SpanPanelSnapshot = coordinator.data
         circuit = snapshot.circuits[circuit_id]
         self.id = circuit_id
-        self._attr_unique_id = f"span_{snapshot.serial_number}_{circuit_id}_{self._setting_key}"
+        self._attr_unique_id = build_load_setting_unique_id(
+            snapshot.serial_number, circuit_id, self._setting_key
+        )
         self._attr_device_info = self._build_device_info(coordinator, snapshot)
         self._attr_name = f"{circuit.name or circuit_id} {self._setting_label}"
 

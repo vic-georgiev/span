@@ -2,6 +2,222 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.3.4] - 11/2026
+
+This release is a dashboard focused release.
+
+### Fixed
+
+- **A panel, circuit or device you rename in Home Assistant now shows its new name on the SPAN Panel card and in the sidebar dashboard.** Before, they kept
+  showing its original name.
+
+- **While Home Assistant is starting, or keeps retrying a panel it can't reach, the SPAN Panel card and the sidebar dashboard say they're waiting for the panel
+  and show it as soon as it's ready.** Before, the card said "Unable to connect to SPAN Panel" until you pressed Retry, and the sidebar showed errors,
+  monitoring as off, or no favorites.
+
+- **When a panel can't start because it needs you to sign in again, needs Home Assistant restarted, or is disabled, the card and the sidebar dashboard now say
+  so and what to do, and show the panel once it starts.** Before, the card said "Unable to connect to SPAN Panel" and the sidebar "SPAN Panel integration is not
+  loaded".
+
+- **A SPAN Panel card left on a dashboard after you remove its panel now says it can't connect, and the sidebar dashboard says when you have no SPAN Panel.**
+  Before, the card was blank and the sidebar showed "Panel device not found. Check device_id in card config."
+
+- **After a panel reloads, for example when you change its options, the card and the sidebar dashboard show its monitoring again.** Before, anything opened
+  during the reload could show monitoring as off until you opened it again.
+
+- **The sidebar dashboard's list of panels updates once the connection to Home Assistant comes back.** Before, a panel added, removed or renamed while the
+  connection was down stayed listed as it was.
+
+- **The Monitoring tab's Event Bus help now says what the `span_panel_current_alert` event is for, and links to the full list of its fields.** Before, it showed
+  a bare list of field names.
+
+- **Current monitoring notifications, including your own notification text through `{name}`, and the `alert_name` that automations read from the
+  `span_panel_current_alert` event now use the name you gave a circuit in Home Assistant instead of its SPAN app name.** If an automation compares `alert_name`
+  to a circuit's name, check it still matches.
+
+- **`{entity_id}` in your own current monitoring notification text now gives the entity ID of the circuit's current sensor, or its power sensor where it has
+  none.** Before, it gave an internal circuit id.
+
+- **Current monitoring actions, such as Get monitoring status or turning monitoring off, now fail with a clear error when the panel hasn't finished loading or
+  the panel named doesn't exist.** Before, Get monitoring status said monitoring was off and turning it off seemed to work but didn't, so check any script that
+  calls these while Home Assistant starts.
+
+- **Turning current monitoring off now stays off after Home Assistant restarts.** Before, on panels first set up with an older release, it came back on at every
+  restart.
+
+## [2.3.3] - 11/2026
+
+**Install 2.3.3 before your panel updates to firmware r202645**, which gives the panel's circuits new device IDs: 2.3.3 carries every circuit entity, device,
+setting and favorite across to them, and each entity keeps its entity ID and history.
+
+### Added
+
+- **The card picker suggests the SPAN Panel card, set up for the right panel, when you pick any of that panel's entities**, those of its circuits, battery,
+  chargers and solar devices included.
+
+- **The dashboard editor offers a SPAN Panel section under Community sections**, which holds the panel's card at the section's full width.
+
+### Changed
+
+- **Only a Home Assistant administrator or an automation can now change a panel's monitoring**, whichever control mode is chosen, while any user can still see
+  its settings and status.
+
+- **The options form now hides settings that have no effect under the current choices**, such as the control settings while no one may operate the panel, and
+  keeps their values for when they show again.
+
+- **Choosing Nobody for "Who may operate the panel" now also stops the control lock's switch being created**, and choosing who may operate the panel again
+  brings the same switch back, armed or disarmed as it was left.
+
+- **A SPAN repair is now removed when you delete its panel's entry, and hidden while that entry is disabled.**
+
+- **For a user who is not an administrator, the Monitoring tab and each circuit's Monitoring section show monitoring read-only**, with every setting still in
+  view and a note saying only an administrator can change it.
+
+- **The side panel's switches are drawn in the colors of Home Assistant's own switches**, and in a theme's switch colors where it sets them.
+
+- **An automation or script that names a circuit by the device ID it had before firmware r202645 still reaches that circuit**, and the log says what to name it
+  by instead.
+
+### Fixed
+
+- **A panel whose setup fails after adding its entities no longer leaves them frozen, and reloading it brings them back.**
+
+- **Adding a panel that is already set up now says it is already configured, rather than that only one panel can be configured.**
+
+- **Reauthenticating a panel whose entry was removed during the reauthentication now ends with a message rather than a bare text key.**
+
+- **The card editor and the sidebar dashboard list each panel once**, where a panel that a helper was linked to before Home Assistant 2026.8 appeared a second
+  time and that second entry did not load.
+
+- **For a user who is not an administrator, the card shows each battery, charger and solar device once**, where one that a helper was linked to before Home
+  Assistant 2026.8 could appear a second time.
+
+- **For a user who may not operate a panel, its breaker switches, priority selects and Enable Switches are shown disabled with the reason**, where a breaker
+  switch they changed was refused and went on showing the change.
+
+- **With two panels, the reload each one needs no longer hangs.** A panel reloads once its new entities first update, on a fresh install or after an upgrade
+  that adds some, and two panels' reloads waited for each other, so neither ran. A reload also no longer waits for unrelated work.
+
+- **A panel reloads once, not twice, after reauthentication, reconfiguration or re-pinning its certificate authority.** Reconfiguring no longer logs Home
+  Assistant's warning that the integration "has an update listener and should use it for scheduling a reload".
+
+- **A reload no longer starts in the middle of the panel's own update**, and a change that nothing in the integration reads, such as the system option for new
+  entities, or a rediscovery that changes nothing, no longer reloads the panel.
+
+- **A change made while a panel is setting up is applied.** An options save that landed during setup was stored but not used until the next restart, and a
+  reconfigure completed while the panel was retrying waited for Home Assistant's next retry, up to ten minutes later. Both now reload the panel straight away.
+
+- **Rotating credentials no longer asks to reauthenticate a panel whose password is fine**, which could happen when the panel was already reloading as the
+  rotation began. A certificate-authority repair raised again by the reload after a re-pin now stays raised instead of disappearing.
+
+- **A monitoring alert for a circuit the panel has not named now names it by its breaker positions**, rather than by its internal device ID.
+
+## [2.3.2] - 11/2026
+
+**Read [Upgrading to Circuit Devices](circuit-devices-upgrade.md) before you upgrade.** 2.3.0 moves each circuit's entities to a device of its own and requires
+Home Assistant 2026.11.
+
+- **The upgrade is designed to be non-destructive:** each entity keeps its entity ID, unique ID and history, and a name you set is kept, less a leading circuit
+  name that would show twice. Going back means restoring a backup (or a copy of config/.storage) taken before the upgrade.
+
+- **A repair lists every displayed name and area the move to circuit devices changed**, and another says when a breaker switch the panel adds later joins its
+  circuit's area, where an area-wide turn-off would reach it. Repairs are normal and not a sign of fault but take action if recommended.
+
+- **Home Assistant 2026.11 or later is now required**, because each circuit now has its own device under the panel, and Home Assistant shows the resulting names
+  correctly only from 2026.11.
+
+### Fixed
+
+- **Discovering or adding a panel no longer logs a warning that its credentials are being sent over plaintext HTTP**, which the schema read that set it off
+  never carries.
+
+## [2.3.1] - 11/2026
+
+**Read [Upgrading to Circuit Devices](circuit-devices-upgrade.md) before you upgrade.** 2.3.0 moves each circuit's entities to a device of its own and requires
+Home Assistant 2026.11.
+
+- **The upgrade is designed to be non-destructive:** each entity keeps its entity ID, unique ID and history, and a name you set is kept, less a leading circuit
+  name that would show twice. Going back means restoring a backup (or a copy of config/.storage) taken before the upgrade.
+
+- **A repair lists every displayed name and area the move to circuit devices changed**, and another says when a breaker switch the panel adds later joins its
+  circuit's area, where an area-wide turn-off would reach it. Repairs are normal and not a sign of fault but take action if recommended.
+
+- **Home Assistant 2026.11 or later is now required**, because each circuit now has its own device under the panel, and Home Assistant shows the resulting names
+  correctly only from 2026.11.
+
+### Changed
+
+- **The grace-period attributes on energy sensors, such as `last_valid_state` and `last_valid_changed`, now appear only while the panel is offline**, the only
+  time the grace period they describe applies.
+
+### Fixed
+
+- **The SPAN Panel card loads on dashboards whose resources are defined in YAML**, and the dashboard resource earlier versions added for the card is removed
+  because the integration now loads it on every dashboard itself.
+- **Energy sensors no longer write a new recorder database row on every snapshot when their reading has not changed**, which greatly reduces database growth
+  (#361).
+
+## [2.3.0] - 11/2026
+
+**Read [Upgrading to Circuit Devices](circuit-devices-upgrade.md) before you upgrade.** 2.3.0 moves each circuit's entities to a device of its own and requires
+Home Assistant 2026.11.
+
+- **The upgrade is designed to be non-destructive:** each entity keeps its entity ID, unique ID and history, and a name you set is kept, less a leading circuit
+  name that would show twice. Going back means restoring a backup (or a copy of config/.storage) taken before the upgrade.
+
+- **A repair lists every displayed name and area the move to circuit devices changed**, and another says when a breaker switch the panel adds later joins its
+  circuit's area, where an area-wide turn-off would reach it. Repairs are normal and not a sign of fault but take action if recommended.
+
+- **Home Assistant 2026.11 or later is now required**, because each circuit now has its own device under the panel, and Home Assistant shows the resulting names
+  correctly only from 2026.11.
+
+### Added
+
+- **On MAIN 32, a tandem's other breaker rating can be copied from the SPAN app in the Monitoring tab or a circuit's side panel**, so current monitoring judges
+  that space against both breakers together; the Breaker Rating sensor keeps showing the panel's rating.
+- **On MAIN 32, the second breaker rating the SPAN app shows for a circuit across two spaces, such as the 30 in 20-30A, can be entered in the Monitoring tab or
+  the circuit's side panel**; since the panel reports only the average of its two legs, the dashboard keeps that rating without applying it and recommends
+  turning monitoring off for that circuit.
+
+### Changed
+
+- **Each circuit is now a device under the panel, named by the circuit's name in the SPAN app**, and its entities are named by what they measure, such as Power;
+  entity IDs do not change, and a name you never changed displays as before unless the move changed the entity's area or left it with an area of its own, as the
+  repair lists.
+- **A circuit's area moves to its device**, taken from its breaker switch, or on a circuit with no switch from its power sensor or else the first of its other
+  entities that has an area, and the circuit's other entities then share it instead of keeping areas of their own.
+- **A circuit whose breaker switch has no area keeps its entities' areas as they were**, so a room-wide turn-off still cannot reach its breaker.
+- **An entity you renamed now shows its circuit's name in front of yours**, as in "Kitchen Outlets Fridge Power", and a name that already began with the
+  circuit's name drops it so it does not show twice.
+- **Templates that read an entity's device**, such as `device_name`, `device_id` or `device_entities`, now see the circuit's device rather than the panel.
+- **In circuit-numbers mode, Recreate entity IDs now offers an ID built from the circuit's name**, matching its displayed name, while new entities still get
+  circuit-number IDs.
+- **The naming option now reads "Circuit names" or "Circuit numbers"**; the stored setting and every entity ID are unchanged.
+- **The alert settings label notification targets as Home Assistant does**, so a notify entity you renamed shows its device's name in front.
+- **Panels on spanos2 firmware, which publishes the older flat eBus schema, are no longer supported**; such a panel is refused with a Repair asking for a
+  firmware update, and reconnects on its own once updated.
+
+### Fixed
+
+- **On panels other than MAIN 32, the Solar device and PV Power are created again wherever the panel publishes a PV power figure, 0 W included**, so solar the
+  panel reports only there, such as solar DC-coupled into a battery, no longer shows as unavailable as it did on 2.2.0.
+- **The panel view draws a tandem-quad across both of its spaces**, where it could draw it over one space and show the other as empty.
+- **Current monitoring judges a tandem-quad against what its heavier leg can carry**, the two-pole breaker's rating plus the larger single-pole one, instead of
+  all three ratings added together.
+- **The dashboard colors and counts a circuit's utilization against that circuit's own monitoring thresholds**, so one set above 100% no longer shows as an
+  alert below them.
+- **Circuits that share a meter are treated as one group across the dashboard**: list rows and Favorites judge them against the group's capacity and draw every
+  expanded circuit's chart, the side panel shows every breaker's rating and the group's capacity, and the Monitoring summary counts the group once.
+- **Current charts draw their limit lines at the circuit's own monitoring thresholds**, with the axis fitted to the highest line and reading, instead of at 80%
+  and 100% of the breaker rating.
+- **Setup says when no TLS connection could be made on the HTTPS port entered** and asks for the port again, instead of reporting that the panel's certificate
+  is not signed by the authority it published, and the certificate repair likewise says when none could be made on the panel's broker port.
+- **A circuit whose relay is locked on no longer reports a shed priority or PCS participation**, which the panel publishes for it but never acts on, so a
+  circuit that stays on in an outage no longer claims it turns off.
+- **The solar and charger link sensors now go unavailable, and are named in the schema Repair, if the panel stops publishing their link status.**
+- **The battery tile shows its power, charge and energy for users who are not administrators**, whose dashboard finds entities without the panel's layout and
+  could not match the battery's readings.
+
 ## [2.2.0] - 11/2026
 
 ### Added

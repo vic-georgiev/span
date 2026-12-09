@@ -1,17 +1,20 @@
 {
   "config": {
     "abort": {
-      "already_configured": "Span Panel déjà configuré. Une seule configuration est possible.",
+      "already_configured": "Ce SPAN Panel est déjà configuré.",
       "cannot_connect": "Échec de la connexion au Span Panel",
       "host_not_set": "Aucune adresse de panneau n'a été définie ; recommencez la configuration.",
-      "no_devices_found": "Aucun appareil trouvé sur le réseau",
       "no_host": "Aucune adresse d'hôte n'a été fournie par le module complémentaire.",
       "no_serial": "Impossible de déterminer le numéro de série du panneau.",
+      "not_ipv4_address": "Le panneau a été découvert à une adresse qui n'est pas IPv4, et la découverte ne prend en charge que les adresses IPv4. Ajoutez le panneau manuellement avec son adresse IPv4 ou son nom d'hôte.",
+      "not_span_panel": "Aucun panneau SPAN doté du micrologiciel v2 n'a répondu à cette adresse. Vérifiez que le panneau est sous tension et joignable.",
+      "panel_firmware_flat": "Ce panneau utilise le micrologiciel spanos2, qui publie l'ancien schéma eBus plat. Mettez à jour le micrologiciel du panneau, puis réessayez.",
+      "reauth_failed": "Ce SPAN Panel n'est plus configuré ; il n'y avait donc rien à réauthentifier.",
       "reauth_successful": "Authentification réussie.",
-      "reconfigure_successful": "Adresse de l'hôte mise à jour avec succès.",
       "unique_id_mismatch": "Le panneau à cette adresse a un numéro de série différent. Vous ne pouvez pas passer à un panneau différent lors de la reconfiguration.",
       "v1_not_supported": "Le micrologiciel v1 n'est pas pris en charge. Veuillez mettre à jour le micrologiciel de votre panneau vers la version v2.",
-      "feed_no_circuits": "Le panneau amont n'a pas encore de circuits à proposer. Réessayez une fois qu'il est connecté."
+      "feed_no_circuits": "Le panneau amont n'a pas encore de circuits à proposer. Réessayez une fois qu'il est connecté.",
+      "no_devices_found": "Aucun panneau à ajouter : le compte SPAN n'en a aucun, ou aucun n'a été choisi."
     },
     "error": {
       "ca_leaf_mismatch": "Le certificat présenté par ce panneau n'est pas signé par l'autorité qu'il a publiée. Vérifiez que le port HTTPS est correct et que rien n'intercepte la connexion, puis réessayez.",
@@ -22,7 +25,9 @@
       "fqdn_registration_failed": "Impossible d'enregistrer le nom de domaine auprès du panneau ou le certificat TLS n'a pas été mis à jour à temps.",
       "host_required": "L'hôte est requis",
       "https_port_is_plaintext": "Le port 80 est le port HTTP en clair. Saisissez le port sur lequel le panneau sert TLS — 443 sauf si quelque chose l'a déplacé.",
+      "https_port_unreachable": "Aucune connexion TLS n'a pu être établie sur le port HTTPS {https_port} ; il n'y avait donc aucun certificat à vérifier auprès de l'autorité publiée par le panneau. Vérifiez que le panneau sert TLS sur ce port — 443 sauf si quelque chose l'a déplacé —, puis réessayez.",
       "invalid_auth": "Authentification invalide",
+      "panel_firmware_flat": "Ce panneau utilise le micrologiciel spanos2, qui publie l'ancien schéma eBus plat. Mettez à jour le micrologiciel du panneau, puis réessayez.",
       "panel_not_ready": "Le panneau n'est pas encore prêt à enregistrer Home Assistant, généralement parce qu'il est encore en cours de démarrage. Patientez un instant, puis réessayez.",
       "passphrase_unavailable": "Le panneau ne peut pas délivrer d'identifiants car sa phrase secrète n'est pas encore disponible. Cela ne signifie pas qu'une phrase secrète incorrecte a été saisie. Patientez quelques minutes, puis réessayez.",
       "rate_limited": "Le panneau limite les tentatives d'enregistrement. Réessayez dans {retry_after} secondes.",
@@ -62,9 +67,9 @@
           "entity_naming_pattern": "Modèle de nommage"
         },
         "data_description": {
-          "entity_naming_pattern": "Les noms conviviaux utilisent les étiquettes de circuit du panneau. Les noms basés sur les onglets utilisent les numéros d'onglets de disjoncteur pour des identifiants d'entité stables."
+          "entity_naming_pattern": "Les deux choix construisent l'identifiant de chaque nouvelle entité une seule fois, à sa création : les noms de circuit à partir du nom du circuit dans l'application SPAN, les numéros de circuit à partir de la position de son disjoncteur. Dans les deux cas, les noms affichés suivent l'application SPAN."
         },
-        "description": "Choisissez comment les entités liées aux circuits sont nommées dans Home Assistant.",
+        "description": "Choisissez comment sont construits les identifiants d'entité des nouvelles entités de circuit.",
         "title": "Nommage des entités de circuit"
       },
       "choose_v2_auth": {
@@ -488,17 +493,38 @@
     "adopted_control_not_delivered": {
       "message": "L'écriture de {property} sur {device} n'a pas pu être transmise au panneau : {reason}. Elle a été refusée plutôt que mise en file d'attente, la valeur est donc inchangée et ne changera pas plus tard."
     },
+    "package_ratings_not_published": {
+      "message": "Le panneau ne publie pas de calibre de disjoncteur pour ce circuit ; des calibres ne peuvent donc pas être copiés depuis l'application SPAN pour celui-ci."
+    },
+    "package_ratings_no_service_rating": {
+      "message": "Le panneau ne publie pas de calibre de service ; les calibres copiés depuis l'application SPAN ne peuvent donc pas être vérifiés par rapport à celui-ci."
+    },
+    "package_ratings_not_arrived": {
+      "message": "Le panneau n'a pas indiqué le calibre de ce circuit, son emplacement de disjoncteur ou son calibre de service, par rapport auxquels les calibres copiés sont vérifiés ; ils ne peuvent donc pas être vérifiés."
+    },
+    "package_ratings_panel_describes_breakers": {
+      "message": "Ce panneau publie chaque circuit d'un disjoncteur multicharge avec son propre calibre, et la surveillance du courant juge les circuits qui partagent un compteur par rapport à ces calibres ; il n'y a donc aucun calibre à copier depuis l'application SPAN."
+    },
+    "package_ratings_spaces": {
+      "message": "Des calibres ne peuvent être copiés depuis l'application SPAN que pour un circuit occupant un ou deux emplacements de disjoncteur."
+    },
+    "package_ratings_not_two": {
+      "message": "Saisissez les deux calibres dans l'ordre où l'application SPAN les affiche, par exemple [20, 30] pour 20-30A, ou le seul calibre du panneau pour les effacer."
+    },
+    "package_ratings_first_not_panel": {
+      "message": "Le premier calibre doit être les {panel_rating} A que le panneau publie pour ce circuit. Saisissez les calibres dans l'ordre où l'application SPAN les affiche."
+    },
+    "package_ratings_above_service_rating": {
+      "message": "Les calibres copiés depuis l'application SPAN dépassent ensemble le calibre de service du panneau, soit {service_rating} A."
+    },
+    "package_ratings_circuit_unknown": {
+      "message": "Ce panneau n'a aucun circuit avec cet identifiant."
+    },
     "circuit_priority_failed": {
       "message": "Le changement de priorité pour {circuit} a été refusé : {reason}. Rien n'a été envoyé au panneau, la priorité est donc inchangée."
     },
     "circuit_priority_not_delivered": {
       "message": "Le changement de priorité pour {circuit} n'a pas pu être transmis au panneau : {reason}. Il a été refusé plutôt que mis en file d'attente, la priorité est donc inchangée."
-    },
-    "circuit_setting_failed": {
-      "message": "La modification de {setting} pour {circuit} a été refusée : {reason}. Le réglage est inchangé."
-    },
-    "circuit_setting_not_delivered": {
-      "message": "La modification de {setting} pour {circuit} n'a pas pris effet : {reason}. Le panneau indique toujours l'ancien réglage."
     },
     "circuit_relay_failed": {
       "message": "La commande du disjoncteur pour {circuit} a été refusée : {reason}. Rien n'a été envoyé au panneau, le disjoncteur n'a donc pas changé de position."
@@ -567,13 +593,22 @@
       "message": "L'entité {entity_id} appartient à un autre SPAN Panel que l'entrée de configuration {config_entry_id}. Omettez config_entry_id ou indiquez le panneau de l'entité."
     },
     "monitoring_not_enabled": {
-      "message": "Aucun panneau SPAN n'a la surveillance de courant activée."
+      "message": "La surveillance du courant est désactivée sur ce SPAN Panel. Activez-la avant de modifier ses seuils."
+    },
+    "monitoring_panel_not_loaded": {
+      "message": "Le SPAN Panel n'est pas chargé, sa surveillance du courant, et les calibres auxquels elle se compare, ne peuvent donc être ni lus ni modifiés."
+    },
+    "monitoring_panel_unknown": {
+      "message": "Aucun SPAN Panel n'a l'entrée de configuration {config_entry_id} ; il n'y a donc aucune surveillance à lire ni à modifier."
     },
     "panel_auth_failed": {
       "message": "L'authentification avec le SPAN Panel a échoué. Veuillez vous réauthentifier."
     },
     "panel_connection_failed": {
       "message": "Échec de la connexion au SPAN Panel à {host}."
+    },
+    "panel_firmware_flat": {
+      "message": "Le SPAN Panel {panel} utilise le micrologiciel spanos2, qui publie l'ancien schéma eBus plat ; mettez à jour son micrologiciel et le panneau se reconnectera de lui-même"
     },
     "panel_not_ready": {
       "message": "Le SPAN Panel n'est pas prêt. Veuillez vérifier que le panneau est en ligne."
@@ -619,6 +654,12 @@
     },
     "unvalidated_hardware_no_model": {
       "message": "La version matérielle {version} avec un modèle inconnu n'a pas été validée avec cette version de l'intégration."
+    },
+    "circuit_setting_failed": {
+      "message": "La modification de {setting} pour {circuit} a été refusée : {reason}. Le réglage est inchangé."
+    },
+    "circuit_setting_not_delivered": {
+      "message": "La modification de {setting} pour {circuit} n'a pas pris effet : {reason}. Le panneau indique toujours l'ancien réglage."
     },
     "history_no_cloud_panels": {
       "message": "Aucun panneau SPAN connecté via le cloud de SPAN, ni associé à un compte SPAN, n'est chargé. L'export de l'historique nécessite l'un des deux."
@@ -738,8 +779,8 @@
     },
     "entity_naming_pattern": {
       "options": {
-        "circuit_numbers": "Numéros de Circuit (ex., span_panel_circuit_15_power)",
-        "friendly_names": "Noms Conviviaux (ex., span_panel_cuisine_prises_power)"
+        "circuit_numbers": "Numéros de circuit (ex., span_panel_circuit_15_power)",
+        "friendly_names": "Noms de circuit (ex., span_panel_cuisine_prises_power)"
       }
     },
     "history_resolution": {
@@ -763,7 +804,7 @@
       "fields": {
         "circuit_id": {
           "name": "Circuit",
-          "description": "L'entité capteur de puissance du circuit."
+          "description": "Le circuit : son capteur de courant, toute autre de ses entités ou son identifiant de circuit."
         },
         "continuous_threshold_pct": {
           "name": "Seuil continu (%)",
@@ -797,7 +838,39 @@
       "fields": {
         "circuit_id": {
           "name": "Circuit",
-          "description": "L'entité capteur de puissance du circuit."
+          "description": "Le circuit : son capteur de courant, toute autre de ses entités ou son identifiant de circuit."
+        },
+        "config_entry_id": {
+          "name": "Entrée de configuration",
+          "description": "Id d'entrée de configuration optionnel. Nécessaire uniquement si plusieurs panneaux SPAN sont configurés."
+        }
+      }
+    },
+    "set_circuit_package_ratings": {
+      "name": "Définir les calibres du bloc du circuit",
+      "description": "Copier depuis l'application SPAN les calibres d'un disjoncteur tandem, dans l'ordre où elle les affiche (20-30A donne [20, 30]), afin que la surveillance du courant juge l'emplacement du circuit par rapport aux deux disjoncteurs ensemble. Le premier doit être le calibre que le panneau publie pour le circuit, et le seul calibre du panneau les efface. Le capteur Calibre du disjoncteur continue d'afficher le calibre du panneau. Proposé uniquement pour un circuit occupant un ou deux emplacements de disjoncteur, les deux disjoncteurs ensemble ne dépassant pas le calibre de service du panneau, et pas sur un panneau qui publie chaque circuit d'un disjoncteur multicharge avec son propre calibre. Une copie pour un circuit occupant deux emplacements est conservée mais pas appliquée, car le panneau n'indique que la moyenne des deux phases de ce circuit, ce qui peut masquer une phase surchargée.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuit",
+          "description": "Le circuit : son capteur de courant, toute autre de ses entités ou son identifiant de circuit."
+        },
+        "package_ratings_a": {
+          "name": "Calibres du bloc (A)",
+          "description": "Les calibres des disjoncteurs tels que l'application SPAN affiche ce circuit, du premier au dernier, en ampères entiers : [20, 30] pour 20-30A. Le premier est le calibre que publie le panneau. Un circuit occupant un ou deux emplacements de disjoncteur accepte une copie ; celle d'un circuit occupant deux emplacements est conservée mais pas appliquée, car le panneau n'indique que la moyenne de ses deux phases."
+        },
+        "config_entry_id": {
+          "name": "Entrée de configuration",
+          "description": "Id d'entrée de configuration optionnel. Nécessaire uniquement si plusieurs panneaux SPAN sont configurés."
+        }
+      }
+    },
+    "clear_circuit_package_ratings": {
+      "name": "Effacer les calibres du bloc du circuit",
+      "description": "Supprimer les calibres copiés depuis l'application SPAN pour un circuit, de sorte que la surveillance du courant le juge selon le calibre de disjoncteur publié par le panneau.",
+      "fields": {
+        "circuit_id": {
+          "name": "Circuit",
+          "description": "Le circuit : son capteur de courant, toute autre de ses entités ou son identifiant de circuit."
         },
         "config_entry_id": {
           "name": "Entrée de configuration",
@@ -1085,7 +1158,8 @@
         "abort": {
           "entry_gone": "Ce SPAN Panel n'est plus configuré.",
           "ca_unreadable": "L'autorité de certification du panneau n'a pas pu être lue. Vérifiez que le panneau est joignable et réessayez.",
-          "ca_leaf_mismatch": "Le certificat présenté par ce panneau n'est pas signé par l'autorité qu'il a publiée ; cette autorité ne vous a donc pas été proposée et rien n'a été modifié. Vérifiez que le port HTTPS est correct et que rien n'intercepte la connexion, puis réessayez."
+          "ca_leaf_mismatch": "Le certificat présenté par ce panneau n'est pas signé par l'autorité qu'il a publiée ; cette autorité ne vous a donc pas été proposée et rien n'a été modifié. Vérifiez que le port HTTPS est correct et que rien n'intercepte la connexion, puis réessayez.",
+          "broker_port_unreachable": "Aucune connexion TLS n'a pu être établie sur le port {broker_port} du broker du panneau ; l'autorité qu'il a publiée n'a donc pas pu être vérifiée auprès du certificat qu'il présente, elle ne vous a pas été proposée et rien n'a été modifié. Vérifiez que le panneau est joignable et sous tension, puis réessayez."
         }
       }
     },
@@ -1101,7 +1175,8 @@
         "abort": {
           "entry_gone": "Ce SPAN Panel n'est plus configuré.",
           "ca_unreadable": "L'autorité de certification du panneau n'a pas pu être lue. Vérifiez que le panneau est joignable et réessayez.",
-          "ca_leaf_mismatch": "Le certificat servi par ce panneau n'est pas signé par l'autorité qu'il a publiée ; cette autorité ne vous a donc pas été proposée et rien n'a été modifié. Vérifiez que le port HTTPS est correct et que rien n'intercepte la connexion, puis réessayez."
+          "ca_leaf_mismatch": "Le certificat servi par ce panneau n'est pas signé par l'autorité qu'il a publiée ; cette autorité ne vous a donc pas été proposée et rien n'a été modifié. Vérifiez que le port HTTPS est correct et que rien n'intercepte la connexion, puis réessayez.",
+          "broker_port_unreachable": "Aucune connexion TLS n'a pu être établie sur le port {broker_port} du broker du panneau ; l'autorité qu'il a publiée n'a donc pas pu être vérifiée auprès du certificat qu'il présente, elle ne vous a pas été proposée et rien n'a été modifié. Vérifiez que le panneau est joignable et sous tension, puis réessayez."
         }
       }
     },
@@ -1124,6 +1199,18 @@
     "unvalidated_hardware_no_model": {
       "title": "Matériel du SPAN Panel non validé avec cette version",
       "description": "La version matérielle {version} avec un modèle inconnu n'a pas été validée avec cette version de l'intégration. La configuration est arrêtée et aucune entité n'est créée pour ce panneau."
+    },
+    "panel_firmware_flat": {
+      "title": "Le micrologiciel du SPAN Panel doit être mis à jour",
+      "description": "{panel} utilise le micrologiciel spanos2, qui publie l'ancien schéma eBus plat que cette intégration ne prend plus en charge. Mettez à jour le micrologiciel du panneau ; une fois à jour, le panneau se reconnectera de lui-même."
+    },
+    "circuit_devices_converted": {
+      "title": "Les circuits du SPAN Panel ont désormais leurs propres appareils",
+      "description": "Chaque circuit de {panel} est désormais un appareil à part entière sous le panneau, nommé d'après le nom du circuit dans l'application SPAN, et ses entités sont nommées d'après ce qu'elles mesurent, par exemple Power. Aucun identifiant d'entité n'a changé ; les automatisations, les scripts et les tableaux de bord qui utilisent des identifiants d'entité continuent donc de fonctionner.\n\n**Noms affichés qui ont changé :**\n\n{renamed}\n\n**Zones déplacées vers l'appareil du circuit**, de sorte que les entités d'un circuit partagent désormais une même zone :\n\n{area_changes}\n\n**Circuits dont les zones ont été laissées telles quelles**, parce que l'interrupteur de leur disjoncteur n'a pas de zone. Leurs entités s'affichent sans le nom du circuit. Pour le rétablir, attribuez une zone à l'appareil du circuit et retirez les zones propres aux entités, en sachant que l'interrupteur du disjoncteur rejoint alors lui aussi cette zone, où une extinction de toute la zone l'atteint.\n\n{circuits_left_in_areas}\n\nLes modèles qui lisent l'appareil d'une entité, comme `device_name` ou `device_entities`, voient désormais l'appareil du circuit au lieu du panneau. Ignorez cet avis une fois que vous l'avez lu."
+    },
+    "breaker_switch_in_area": {
+      "title": "Un interrupteur de disjoncteur du SPAN Panel a rejoint une zone",
+      "description": "{switch} est un nouvel interrupteur de disjoncteur sur un circuit dont l'appareil se trouve dans {area} ; l'interrupteur se trouve donc lui aussi dans {area}. Une action sur toute la zone, comme tout éteindre dans {area}, coupe désormais ce disjoncteur. Pour le tenir à l'écart de telles actions, attribuez à l'interrupteur une autre zone qui lui soit propre ou retirez la zone de l'appareil de son circuit. Ignorez cet avis une fois que vous l'avez lu."
     },
     "cloud_fields_unavailable": {
       "title": "Non disponible via le cloud SPAN",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Coroutine, Mapping
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -11,10 +11,12 @@ from homeassistant.const import CONF_ACCESS_TOKEN, CONF_HOST
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.util.hass_dict import HassKey
 from homeassistant.util.json import JsonObjectType, JsonValueType
 import httpx
-from span_panel_api import rotate_passphrase
+import probatio as vol
+from span_panel_api import PassphraseRotation, SpanPanelSnapshot, rotate_passphrase
 from span_panel_api.exceptions import (
     SpanPanelAPIError,
     SpanPanelAuthError,
@@ -24,9 +26,8 @@ from span_panel_api.exceptions import (
     SpanPanelTimeoutError,
     SpanPanelTLSVerificationError,
 )
-import voluptuous as vol
 
-from .config_flow_validation import PanelCaUnusableError, panel_rest_transport
+from .config_flow_validation import PanelCaUnusableError, PanelRestTransport, panel_rest_transport
 from .const import (
     CONF_API_VERSION,
     CONF_EBUS_BROKER_PASSWORD,
@@ -35,17 +36,23 @@ from .const import (
     VALID_GRAPH_HORIZONS,
 )
 from .current_monitor import CurrentMonitor
-from .frontend import FavoriteKind, async_get_favorites, async_set_favorite
-from .graph_horizon import GraphHorizonManager
+from .device_id_migration import current_circuit_id
+from .entity_resolver import resolve_circuit_id
+from .frontend import async_get_favorites, async_set_favorite
+from .graph_horizon import GraphHorizonManager, GraphHorizonSettings
 from .hardware_guard import async_read_hardware_version, registers_by_passphrase_only
 from .id_builder import build_circuit_unique_id, match_circuit_id
+from .json_values import json_object
 from .options import (
     CONTINUOUS_THRESHOLD_PCT,
     COOLDOWN_DURATION_M,
     SPIKE_THRESHOLD_PCT,
     WINDOW_DURATION_M,
 )
+from .package_ratings import panel_describes_breakers
+from .panel_settings import FavoriteKind, PanelFavorites
 from .runtime import SpanPanelRuntimeData, loaded_runtime_data
+from .util import circuit_id_of_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,11 +74,11 @@ _ROTATION_LOCKS: HassKey[dict[str, asyncio.Lock]] = HassKey(f"{DOMAIN}_rotation_
 
 
 def rotation_in_progress(hass: HomeAssistant, entry_id: str) -> bool:
-    """Return whether `rotate_credentials` is reconnecting this entry.
+    """Return whether `rotate_credentials` is replacing this entry's credential or reconnecting it.
 
-    While it is, setup reports a broker credential refusal as not ready rather
-    than starting a reauth flow, and the options listener leaves the reload to
-    the service.
+    While it is, from before the panel replaces the broker password until the
+    last reconnect attempt, setup reports a broker credential refusal as not
+    ready rather than starting a reauth flow.
     """
     return entry_id in hass.data.get(_ROTATIONS_IN_PROGRESS, set())
 
@@ -145,8 +152,6 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 continue
 
             snapshot = runtime_data.coordinator.data
-            if snapshot is None:
-                continue
             serial = snapshot.serial_number
             circuits: list[JsonValueType] = []
 
@@ -241,6 +246,44 @@ def _build_clear_mains_threshold_schema() -> vol.Schema:
     )
 
 
+def _breaker_rating_a(value: object) -> int:
+    """Validate one breaker rating as the SPAN app shows it: whole amps, at least 1.
+
+    A bool is refused although Python counts it an int: `true` is no rating, and
+    stored as one it would no longer read back as a number.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise vol.Invalid("expected a whole number of amps")
+    if value < 1:
+        raise vol.Invalid("a breaker rating is at least 1 A")
+    return value
+
+
+def _build_set_circuit_package_ratings_schema() -> vol.Schema:
+    """Build schema for set_circuit_package_ratings service.
+
+    Each rating is checked here; how many there are, and how they relate to the
+    panel's, is the manager's to judge, since each refusal has its own message.
+    """
+    return vol.Schema(
+        {
+            vol.Required("circuit_id"): str,
+            vol.Required("package_ratings_a"): [_breaker_rating_a],
+            vol.Optional("config_entry_id"): str,
+        }
+    )
+
+
+def _build_clear_circuit_package_ratings_schema() -> vol.Schema:
+    """Build schema for clear_circuit_package_ratings service."""
+    return vol.Schema(
+        {
+            vol.Required("circuit_id"): str,
+            vol.Optional("config_entry_id"): str,
+        }
+    )
+
+
 def _build_set_global_monitoring_schema() -> vol.Schema:
     """Build schema for set_global_monitoring service."""
     return vol.Schema(
@@ -261,28 +304,56 @@ def _build_set_global_monitoring_schema() -> vol.Schema:
     )
 
 
-def _raise_if_entitys_panel_not_loaded(
-    hass: HomeAssistant, target: str, panel_entry_id: str | None
-) -> None:
-    """Refuse a threshold call whose entity's own panel is chosen but not loaded.
+def _service_name(call: ServiceCall) -> str:
+    """Return the service a call was made to, as an automation names it: `span_panel.set_circuit_threshold`."""
+    return f"{call.domain}.{call.service}"
 
-    Said as that, rather than as monitoring being off, which nothing has read. A
-    loaded panel, no chosen panel, and a raw id, which belongs to no entity, are
-    all left to the caller's own refusal.
+
+def _named_panel_entry_id(hass: HomeAssistant, call: ServiceCall) -> str | None:
+    """Return the config entry a monitoring call names, or None where it names none.
+
+    Refused where the id is no SPAN Panel's entry, whether no entry has it or
+    another integration's does: said as that, rather than as a panel that is
+    not loaded, which a caller waiting for it to load would wait on for good.
     """
-    if panel_entry_id is None:
-        return
-    config_entry = hass.config_entries.async_get_entry(panel_entry_id)
-    if config_entry is not None and loaded_runtime_data(config_entry) is not None:
-        return
-    entity_entry = er.async_get(hass).async_get(target)
-    if entity_entry is not None and entity_entry.platform == DOMAIN:
+    entry_id: str | None = call.data.get("config_entry_id")
+    if entry_id is None:
+        return None
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None or entry.domain != DOMAIN:
         raise ServiceValidationError(
-            f"The SPAN Panel that entity {target} belongs to is not loaded.",
+            f"No SPAN Panel has config entry {entry_id}.",
             translation_domain=DOMAIN,
-            translation_key="favorite_panel_not_loaded",
-            translation_placeholders={"entity_id": target},
+            translation_key="monitoring_panel_unknown",
+            translation_placeholders={"config_entry_id": entry_id},
         )
+    return entry_id
+
+
+def _loaded_monitoring_panel(
+    hass: HomeAssistant, config_entry_id: str | None
+) -> tuple[SpanPanelRuntimeData, ConfigEntry]:
+    """Return the loaded panel a monitoring service acts on: the one chosen, else the first loaded.
+
+    Every monitoring service, read or write, finds its panel here. One that is
+    not loaded is refused, in every state that keeps it so (setting up,
+    retrying, failed, disabled), and said as that, never as monitoring being
+    off, which nothing has read: a script asking while Home Assistant started
+    was told monitoring was off on a panel that had it on, and turning it off
+    was answered with success while the stored setting turned it on again once
+    the panel loaded. For a status read, the card waits for the entry to load on
+    this refusal, by its error code, translation domain and key; it waits on no
+    write's.
+    """
+    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        runtime_data = loaded_runtime_data(entry)
+        if runtime_data is not None and config_entry_id in (None, entry.entry_id):
+            return runtime_data, entry
+    raise ServiceValidationError(
+        "The SPAN Panel is not loaded, so its monitoring cannot be read or changed.",
+        translation_domain=DOMAIN,
+        translation_key="monitoring_panel_not_loaded",
+    )
 
 
 def _threshold_panel_entry_id(
@@ -313,24 +384,35 @@ def _threshold_panel_entry_id(
     return owner or requested
 
 
+def _async_register_monitoring_write(
+    hass: HomeAssistant,
+    service: str,
+    handler: Callable[[ServiceCall], Coroutine[None, None, None]],
+    schema: vol.Schema,
+) -> None:
+    """Register a service that changes current monitoring, under Home Assistant's admin-service rule.
+
+    These services change monitoring's settings, its thresholds, the ratings it
+    judges against and the notifications it sends. A call from a logged-in user
+    who is not an administrator is refused with Core's `Unauthorized` before
+    `handler` runs, so nothing changes. A call with no user -- an automation, or
+    a script an automation runs -- goes through, since only an administrator can
+    write either.
+
+    The rule holds in every control mode: who may operate the panel governs its
+    breakers, not what monitoring watches or whom it notifies. Reading monitoring
+    stays open to every user.
+    """
+    async_register_admin_service(hass, DOMAIN, service, handler, schema=schema)
+
+
 def _async_register_monitoring_services(hass: HomeAssistant) -> None:
-    """Register current monitoring services."""
+    """Register current monitoring services.
 
-    def _get_runtime_data(
-        config_entry_id: str | None = None,
-    ) -> tuple[SpanPanelRuntimeData, ConfigEntry] | None:
-        """Find SPAN panel runtime data and entry.
-
-        When config_entry_id is provided, returns that specific entry.
-        Otherwise falls back to the first loaded entry.
-        """
-        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
-            runtime_data = loaded_runtime_data(entry)
-            if runtime_data is None:
-                continue
-            if config_entry_id is None or entry.entry_id == config_entry_id:
-                return runtime_data, entry
-        return None
+    Every service here but `get_monitoring_status` changes monitoring, so each
+    is registered through `_async_register_monitoring_write`. Each finds its
+    panel through `_named_panel_entry_id` and `_loaded_monitoring_panel`.
+    """
 
     def _get_monitored(
         call: ServiceCall, target: str
@@ -339,45 +421,41 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
 
         The panel is `_threshold_panel_entry_id`'s choice. The runtime data comes
         with the monitor because a circuit is resolved against the coordinator's
-        live circuit ids, which the monitor itself does not hold until the
-        coordinator's next push.
-        """
-        panel_entry_id = _threshold_panel_entry_id(hass, target, call.data.get("config_entry_id"))
-        result = _get_runtime_data(panel_entry_id)
-        if result is not None:
-            runtime_data, _entry = result
-            if runtime_data.coordinator.current_monitor is not None:
-                return runtime_data.coordinator.current_monitor, runtime_data
-        _raise_if_entitys_panel_not_loaded(hass, target, panel_entry_id)
-        raise ServiceValidationError(
-            "No SPAN panel with current monitoring enabled.",
-            translation_domain=DOMAIN,
-            translation_key="monitoring_not_enabled",
-        )
+        live snapshot, as every service resolves its target, rather than the
+        monitor's own, which is the last it judged or, before the first, the one
+        it was built holding.
 
-    async def _get_or_create_monitor(
-        config_entry_id: str | None = None,
-    ) -> CurrentMonitor:
-        """Find or bootstrap a CurrentMonitor for the specified panel."""
-        result = _get_runtime_data(config_entry_id)
-        if result is None:
+        `monitoring_not_enabled` is this refusal alone: the panel is loaded, and
+        its monitoring is off.
+        """
+        panel_entry_id = _threshold_panel_entry_id(hass, target, _named_panel_entry_id(hass, call))
+        runtime_data, _entry = _loaded_monitoring_panel(hass, panel_entry_id)
+        monitor = runtime_data.coordinator.current_monitor
+        if monitor is None:
             raise ServiceValidationError(
-                "No SPAN panel integration loaded.",
+                "Current monitoring is off on this SPAN Panel.",
                 translation_domain=DOMAIN,
                 translation_key="monitoring_not_enabled",
             )
-        runtime_data, entry = result
+        return monitor, runtime_data
+
+    async def _get_or_create_monitor(config_entry_id: str | None) -> CurrentMonitor:
+        """Find or bootstrap a CurrentMonitor for the specified panel."""
+        runtime_data, entry = _loaded_monitoring_panel(hass, config_entry_id)
         if runtime_data.coordinator.current_monitor is not None:
             return runtime_data.coordinator.current_monitor
-        monitor = CurrentMonitor(hass, entry)
+        monitor = CurrentMonitor(
+            hass,
+            entry,
+            runtime_data.coordinator.package_rating_manager,
+            runtime_data.coordinator.data,
+        )
         await monitor.async_start()
         runtime_data.coordinator.current_monitor = monitor
-        # Seed the monitor with the coordinator's latest snapshot so that
-        # get_monitoring_status returns circuits immediately (before the
-        # next coordinator poll cycle).
-        snapshot = runtime_data.coordinator.data
-        if snapshot is not None:
-            monitor.process_snapshot(snapshot)
+        # Monitoring switched on here judges the panel at once, where setup leaves
+        # that to the next update: the coordinator's latest snapshot, read after
+        # the store has loaded, so a push that landed meanwhile is the one judged.
+        monitor.process_snapshot(runtime_data.coordinator.data)
         return monitor
 
     async def async_handle_set_circuit_threshold(call: ServiceCall) -> None:
@@ -386,7 +464,7 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
         data.pop("config_entry_id", None)
         monitor, runtime_data = _get_monitored(call, entity_id)
         circuit_id = monitor.resolve_entity_to_circuit_id(
-            entity_id, runtime_data.coordinator.data.circuits.keys()
+            entity_id, runtime_data.coordinator.data, service=_service_name(call)
         )
         monitor.set_circuit_override(circuit_id, data)
 
@@ -394,7 +472,7 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
         entity_id = call.data["circuit_id"]
         monitor, runtime_data = _get_monitored(call, entity_id)
         circuit_id = monitor.resolve_entity_to_circuit_id(
-            entity_id, runtime_data.coordinator.data.circuits.keys()
+            entity_id, runtime_data.coordinator.data, service=_service_name(call)
         )
         monitor.clear_circuit_override(circuit_id)
 
@@ -415,16 +493,18 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
     async def async_handle_get_monitoring_status(
         call: ServiceCall,
     ) -> ServiceResponse:
-        entry_id = call.data.get("config_entry_id")
-        result = _get_runtime_data(entry_id)
-        if result is None:
-            return {"enabled": False}
-        runtime_data, _entry = result
+        runtime_data, _entry = _loaded_monitoring_panel(hass, _named_panel_entry_id(hass, call))
         monitor = runtime_data.coordinator.current_monitor
         if monitor is None:
             return {"enabled": False}
-        status: JsonObjectType = monitor.get_monitoring_status()
+        status = json_object(monitor.get_monitoring_status())
         status["enabled"] = True
+        # Whether the panel takes copied package ratings, as the topology root says,
+        # so the Monitoring tab, which reads only this status, need not fetch the
+        # topology for it.
+        status["monitoring_rating_offered"] = not panel_describes_breakers(
+            runtime_data.coordinator.data
+        )
         # `MonitoringSettings` is `dict[str, int | bool | str]`, which `dict` is
         # invariant in, so it needs widening rather than casting to sit in a
         # JSON response. `get_global_settings` builds a fresh dict per call, so
@@ -433,46 +513,47 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
         status["global_settings"] = global_settings
         return status
 
-    hass.services.async_register(
-        DOMAIN,
+    _async_register_monitoring_write(
+        hass,
         "set_circuit_threshold",
         async_handle_set_circuit_threshold,
-        schema=_build_set_circuit_threshold_schema(),
+        _build_set_circuit_threshold_schema(),
     )
-    hass.services.async_register(
-        DOMAIN,
+    _async_register_monitoring_write(
+        hass,
         "clear_circuit_threshold",
         async_handle_clear_circuit_threshold,
-        schema=_build_clear_circuit_threshold_schema(),
+        _build_clear_circuit_threshold_schema(),
     )
-    hass.services.async_register(
-        DOMAIN,
+    _async_register_monitoring_write(
+        hass,
         "set_mains_threshold",
         async_handle_set_mains_threshold,
-        schema=_build_set_mains_threshold_schema(),
+        _build_set_mains_threshold_schema(),
     )
-    hass.services.async_register(
-        DOMAIN,
+    _async_register_monitoring_write(
+        hass,
         "clear_mains_threshold",
         async_handle_clear_mains_threshold,
-        schema=_build_clear_mains_threshold_schema(),
+        _build_clear_mains_threshold_schema(),
     )
 
     async def async_handle_set_global_monitoring(call: ServiceCall) -> None:
         data = dict(call.data)
         enabled = data.pop("enabled", None)
-        entry_id = data.pop("config_entry_id", None)
+        data.pop("config_entry_id", None)
+        entry_id = _named_panel_entry_id(hass, call)
 
         if enabled is False:
-            # Disable monitoring: stop the monitor and mark storage as disabled
-            result = _get_runtime_data(entry_id)
-            if result is not None:
-                runtime_data, entry = result
-                monitor = runtime_data.coordinator.current_monitor
-                if monitor is not None:
-                    monitor.async_stop()
-                    await monitor.async_save_disabled()
-                    runtime_data.coordinator.current_monitor = None
+            # Disable monitoring: stop the monitor and mark storage as disabled.
+            # Only a loaded panel's: one that is not loaded is refused, where a
+            # success would have left its stored setting to turn it on again.
+            runtime_data, _entry = _loaded_monitoring_panel(hass, entry_id)
+            monitor = runtime_data.coordinator.current_monitor
+            if monitor is not None:
+                monitor.async_stop()
+                await monitor.async_save_disabled()
+                runtime_data.coordinator.current_monitor = None
             return
 
         monitor = await _get_or_create_monitor(entry_id)
@@ -486,36 +567,88 @@ def _async_register_monitoring_services(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Optional("config_entry_id"): str}),
         supports_response=SupportsResponse.ONLY,
     )
-    hass.services.async_register(
-        DOMAIN,
+    _async_register_monitoring_write(
+        hass,
         "set_global_monitoring",
         async_handle_set_global_monitoring,
-        schema=_build_set_global_monitoring_schema(),
+        _build_set_global_monitoring_schema(),
     )
 
     async def async_handle_test_notification(call: ServiceCall) -> None:
         from .alert_dispatcher import dispatch_test_alert  # pylint: disable=import-outside-toplevel
 
-        entry_id = call.data.get("config_entry_id")
-        monitor = await _get_or_create_monitor(entry_id)
+        monitor = await _get_or_create_monitor(_named_panel_entry_id(hass, call))
         settings = monitor.get_global_settings()
         dispatch_test_alert(hass, settings)
 
-    hass.services.async_register(
-        DOMAIN,
+    # A write too: it sends to every target the settings name, and starts
+    # monitoring on a panel where it is off.
+    _async_register_monitoring_write(
+        hass,
         "test_notification",
         async_handle_test_notification,
-        schema=vol.Schema({vol.Optional("config_entry_id"): str}),
+        vol.Schema({vol.Optional("config_entry_id"): str}),
+    )
+
+
+def _async_register_package_rating_services(hass: HomeAssistant) -> None:
+    """Register the services that set and clear the package ratings copied from the SPAN app for a circuit.
+
+    Neither touches the monitor: monitoring merely reads the rating the entry
+    gives, so both work whether monitoring is on or off. Both still change the
+    rating monitoring judges against, so both are registered through
+    `_async_register_monitoring_write`.
+    """
+
+    def _get_runtime_data(call: ServiceCall, target: str) -> SpanPanelRuntimeData:
+        """Find the runtime data of the panel `target` belongs to.
+
+        The panel is `_threshold_panel_entry_id`'s choice, as for the threshold
+        services: an entity belongs to one panel, and a raw circuit id goes to the
+        panel the call names, or else the first loaded. Refused as every other
+        monitoring write is, by `_named_panel_entry_id` and `_loaded_monitoring_panel`.
+        """
+        panel_entry_id = _threshold_panel_entry_id(hass, target, _named_panel_entry_id(hass, call))
+        runtime_data, _entry = _loaded_monitoring_panel(hass, panel_entry_id)
+        return runtime_data
+
+    async def async_handle_set_circuit_package_ratings(call: ServiceCall) -> None:
+        target = call.data["circuit_id"]
+        runtime_data = _get_runtime_data(call, target)
+        snapshot = runtime_data.coordinator.data
+        circuit_id = resolve_circuit_id(hass, target, snapshot, service=_service_name(call))
+        runtime_data.coordinator.package_rating_manager.set_package_ratings(
+            circuit_id, snapshot, call.data["package_ratings_a"]
+        )
+
+    async def async_handle_clear_circuit_package_ratings(call: ServiceCall) -> None:
+        target = call.data["circuit_id"]
+        runtime_data = _get_runtime_data(call, target)
+        snapshot = runtime_data.coordinator.data
+        circuit_id = resolve_circuit_id(hass, target, snapshot, service=_service_name(call))
+        runtime_data.coordinator.package_rating_manager.clear_package_ratings(circuit_id, snapshot)
+
+    _async_register_monitoring_write(
+        hass,
+        "set_circuit_package_ratings",
+        async_handle_set_circuit_package_ratings,
+        _build_set_circuit_package_ratings_schema(),
+    )
+    _async_register_monitoring_write(
+        hass,
+        "clear_circuit_package_ratings",
+        async_handle_clear_circuit_package_ratings,
+        _build_clear_circuit_package_ratings_schema(),
     )
 
 
 def _async_register_graph_horizon_services(hass: HomeAssistant) -> None:
     """Register graph time horizon services."""
 
-    def _get_horizon_manager(
+    def _get_horizon_panel(
         call: ServiceCall,
-    ) -> GraphHorizonManager:
-        """Find the GraphHorizonManager for the given entry."""
+    ) -> tuple[GraphHorizonManager, SpanPanelSnapshot]:
+        """Find the GraphHorizonManager for the given entry, with its panel's live snapshot."""
         entry_id = call.data.get("config_entry_id")
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):
             runtime_data = loaded_runtime_data(entry)
@@ -524,11 +657,25 @@ def _async_register_graph_horizon_services(hass: HomeAssistant) -> None:
             if entry_id is None or entry.entry_id == entry_id:
                 mgr = runtime_data.coordinator.graph_horizon_manager
                 if mgr is not None:
-                    return mgr
+                    return mgr, runtime_data.coordinator.data
         raise ServiceValidationError(
             "No SPAN panel with graph horizon manager found.",
             translation_domain=DOMAIN,
             translation_key="graph_horizon_not_available",
+        )
+
+    def _get_horizon_manager(call: ServiceCall) -> GraphHorizonManager:
+        """Find the GraphHorizonManager for the given entry."""
+        return _get_horizon_panel(call)[0]
+
+    def _horizon_circuit_id(call: ServiceCall, snapshot: SpanPanelSnapshot) -> str:
+        """Return the circuit a horizon call names: verbatim, or under its new id for an old one.
+
+        These actions take a circuit id and nothing else, so an old one is
+        corrected to the new id, never to the circuit's entity.
+        """
+        return current_circuit_id(
+            snapshot, call.data["circuit_id"], service=_service_name(call), takes_entity=False
         )
 
     async def async_handle_set_graph_time_horizon(call: ServiceCall) -> None:
@@ -537,14 +684,14 @@ def _async_register_graph_horizon_services(hass: HomeAssistant) -> None:
         manager.set_global_horizon(horizon)
 
     async def async_handle_set_circuit_graph_horizon(call: ServiceCall) -> None:
-        manager = _get_horizon_manager(call)
-        circuit_id = call.data["circuit_id"]
+        manager, snapshot = _get_horizon_panel(call)
+        circuit_id = _horizon_circuit_id(call, snapshot)
         horizon = call.data["horizon"]
         manager.set_circuit_horizon(circuit_id, horizon)
 
     async def async_handle_clear_circuit_graph_horizon(call: ServiceCall) -> None:
-        manager = _get_horizon_manager(call)
-        circuit_id = call.data["circuit_id"]
+        manager, snapshot = _get_horizon_panel(call)
+        circuit_id = _horizon_circuit_id(call, snapshot)
         manager.clear_circuit_horizon(circuit_id)
 
     async def async_handle_set_subdevice_graph_horizon(call: ServiceCall) -> None:
@@ -569,9 +716,10 @@ def _async_register_graph_horizon_services(hass: HomeAssistant) -> None:
             if entry_id is None or entry.entry_id == entry_id:
                 mgr = runtime_data.coordinator.graph_horizon_manager
                 if mgr is not None:
-                    settings: JsonObjectType = mgr.get_all_settings()
-                    return settings
-        return {"global_horizon": DEFAULT_GRAPH_HORIZON, "circuits": {}}
+                    return json_object(mgr.get_all_settings())
+        return json_object(
+            GraphHorizonSettings(global_horizon=DEFAULT_GRAPH_HORIZON, circuits={}, sub_devices={})
+        )
 
     hass.services.async_register(
         DOMAIN,
@@ -639,6 +787,69 @@ def _async_register_graph_horizon_services(hass: HomeAssistant) -> None:
     )
 
 
+def _known_circuit_ids(
+    live: Collection[str] | None,
+    stored: Mapping[str, PanelFavorites],
+    panel_device_id: str,
+) -> set[str]:
+    """Return the circuit ids a favorite may name: the live ones and the panel's stored ones."""
+    panel = stored.get(panel_device_id)
+    return {*(live or ()), *(panel["circuits"] if panel is not None else ())}
+
+
+def _circuit_device_target(
+    device_registry: dr.DeviceRegistry, device_entry: dr.ChildDeviceEntry
+) -> tuple[str, str] | None:
+    """Return ``(panel_device_id, circuit_id)`` for a circuit's own device, or None.
+
+    The panel is the device's parent, and the circuit is the one the
+    device's identifier names on that panel, by the serial the panel
+    device's own identifier carries. Read from the registry alone, so it
+    answers for a panel that is not loaded. Any other child device, and a
+    circuit device naming a panel that is not its parent, is None.
+    """
+    panel_device = device_registry.async_get(
+        device_entry.parent_device_id, include_child_devices=False
+    )
+    if panel_device is None:
+        return None
+    for domain, serial in panel_device.identifiers:
+        if domain != DOMAIN:
+            continue
+        circuit_id = circuit_id_of_device(serial, device_entry)
+        if circuit_id is not None:
+            return panel_device.id, circuit_id
+    return None
+
+
+def _not_on_a_span_device(entity_id: str) -> ServiceValidationError:
+    """Return the refusal for an entity that sits on no device of a SPAN panel."""
+    return ServiceValidationError(
+        f"Entity {entity_id} does not belong to a SPAN Panel device.",
+        translation_domain=DOMAIN,
+        translation_key="favorite_not_span_entity",
+        translation_placeholders={"entity_id": entity_id},
+    )
+
+
+def _names_no_known_circuit(entity_id: str, *, panel_loaded: bool) -> ServiceValidationError:
+    """Return why an entity names no circuit a favorite can be: no panel to ask, or no such circuit."""
+    if not panel_loaded:
+        return ServiceValidationError(
+            f"The SPAN Panel that entity {entity_id} belongs to is not loaded.",
+            translation_domain=DOMAIN,
+            translation_key="favorite_panel_not_loaded",
+            translation_placeholders={"entity_id": entity_id},
+        )
+    return ServiceValidationError(
+        f"Could not derive a favorite target from entity {entity_id}. "
+        "Pick a circuit sensor (current/power) or a sub-device sensor.",
+        translation_domain=DOMAIN,
+        translation_key="favorite_no_circuit_uuid",
+        translation_placeholders={"entity_id": entity_id},
+    )
+
+
 def _async_register_favorites_services(hass: HomeAssistant) -> None:
     """Register cross-panel favorites services (domain-level).
 
@@ -659,14 +870,18 @@ def _async_register_favorites_services(hass: HomeAssistant) -> None:
         return runtime_data.coordinator.data.circuits.keys()
 
     def _resolve_entity_to_favorite_target(
-        entity_id: str, stored: Mapping[str, Mapping[str, Collection[str]]]
+        entity_id: str, stored: Mapping[str, PanelFavorites]
     ) -> tuple[str, FavoriteKind, str]:
         """Return ``(panel_device_id, kind, target_id)`` for a SPAN entity.
 
         ``kind`` is ``"circuits"`` or ``"sub_devices"``. For circuits,
-        ``target_id`` is the panel-local circuit id that the entity's unique_id
-        names, among the live snapshot's ids and the panel's circuits in
-        ``stored``. Removal passes the stored favorites, which are ids the panel
+        ``target_id`` is the panel-local circuit id, among the live snapshot's
+        ids and the panel's circuits in ``stored``. A circuit entity sits on its
+        circuit's own device, a child of the panel device, so the circuit is the
+        one that device's identifier names and the panel is the device's parent.
+        An entity the conversion left on the panel device, because its circuit
+        had already gone from the panel, is read by the circuit id its unique_id
+        names. Removal passes the stored favorites, which are ids the panel
         once published, so a circuit that has left the panel, or a panel that is
         not loaded, can still have its favorite removed; adding passes none, so
         only a circuit the panel publishes now becomes one. For sub-devices,
@@ -698,18 +913,23 @@ def _async_register_favorites_services(hass: HomeAssistant) -> None:
 
         device_registry = dr.async_get(hass)
         device_entry = device_registry.async_get(entry.device_id)
-        # From 2026.9 `async_get` can answer with a child device, a part of
-        # another device with no `via_device_id`. SPAN registers none, so a
-        # child device is not a SPAN Panel device either.
-        if not isinstance(device_entry, dr.DeviceEntry) or not any(
+        # A child device is a part of another device, with no `via_device_id`
+        # to walk. The only ones SPAN registers are its circuits' own devices.
+        if isinstance(device_entry, dr.ChildDeviceEntry):
+            circuit_target = _circuit_device_target(device_registry, device_entry)
+            if circuit_target is None:
+                raise _not_on_a_span_device(entity_id)
+            panel_device_id, device_circuit_id = circuit_target
+            live = _live_circuit_ids(entry.config_entry_id)
+            known = _known_circuit_ids(live, stored, panel_device_id)
+            if device_circuit_id in known:
+                return panel_device_id, "circuits", device_circuit_id
+            raise _names_no_known_circuit(entity_id, panel_loaded=live is not None)
+
+        if device_entry is None or not any(
             domain == DOMAIN for domain, _ in device_entry.identifiers
         ):
-            raise ServiceValidationError(
-                f"Entity {entity_id} does not belong to a SPAN Panel device.",
-                translation_domain=DOMAIN,
-                translation_key="favorite_not_span_entity",
-                translation_placeholders={"entity_id": entity_id},
-            )
+            raise _not_on_a_span_device(entity_id)
 
         # Resolve the panel device id. Sub-devices register with
         # via_device_id; main panels never do, so via_device_id presence is a
@@ -741,8 +961,9 @@ def _async_register_favorites_services(hass: HomeAssistant) -> None:
         if device_entry.via_device_id is not None:
             return panel_device_id, "sub_devices", device_entry.id
 
-        # Main-panel entity (regular breaker circuit) — favorite the
-        # circuit. Its unique_id names a circuit id
+        # An entity on the panel device itself. The entities of a circuit that
+        # had gone from the panel before circuits were given devices of their
+        # own are still here, and their unique_id still names the circuit
         # (``span_{serial}_{circuit_id}_{suffix}``); an id is opaque, so it is
         # found among the ids the panel publishes, or once published, rather
         # than by its shape.
@@ -754,40 +975,23 @@ def _async_register_favorites_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"entity_id": entity_id},
             )
         live = _live_circuit_ids(entry.config_entry_id)
-        known = {*(live or ()), *stored.get(panel_device_id, {}).get("circuits", ())}
-        circuit_id = match_circuit_id(entry.unique_id, known)
+        circuit_id = match_circuit_id(
+            entry.unique_id, _known_circuit_ids(live, stored, panel_device_id)
+        )
         if circuit_id is not None:
             return panel_device_id, "circuits", circuit_id
+        raise _names_no_known_circuit(entity_id, panel_loaded=live is not None)
 
-        if live is None:
-            raise ServiceValidationError(
-                f"The SPAN Panel that entity {entity_id} belongs to is not loaded.",
-                translation_domain=DOMAIN,
-                translation_key="favorite_panel_not_loaded",
-                translation_placeholders={"entity_id": entity_id},
-            )
-        raise ServiceValidationError(
-            f"Could not derive a favorite target from entity {entity_id}. "
-            "Pick a circuit sensor (current/power) or a sub-device sensor.",
-            translation_domain=DOMAIN,
-            translation_key="favorite_no_circuit_uuid",
-            translation_placeholders={"entity_id": entity_id},
-        )
-
-    def _favorites_response(favorites: dict[str, dict[str, list[str]]]) -> ServiceResponse:
+    def _favorites_response(favorites: Mapping[str, PanelFavorites]) -> ServiceResponse:
         """Wrap the favorites map in the shape all three favorites services return.
 
         The map is rebuilt rather than handed over as-is because `dict` and
         `list` are invariant: the storage type says exactly `list[str]`, and a
         JSON response value says `list[JsonValueType]`, so the two are not the
-        same type however identical the contents. Rebuilding also means the
-        response cannot alias the caller's map.
+        same type however identical the contents (`json_object`). Rebuilding
+        also means the response cannot alias the caller's map.
         """
-        payload: JsonObjectType = {
-            panel_device_id: {kind: list(target_ids) for kind, target_ids in kinds.items()}
-            for panel_device_id, kinds in favorites.items()
-        }
-        return {"favorites": payload}
+        return {"favorites": json_object(favorites)}
 
     async def async_handle_get_favorites(_call: ServiceCall) -> ServiceResponse:
         return _favorites_response(await async_get_favorites(hass))
@@ -843,6 +1047,8 @@ async def _async_require_admin_caller(hass: HomeAssistant, call: ServiceCall) ->
 
     A contextless call is refused outright rather than being treated as
     trusted: an unattended automation has no business rotating credentials.
+    That is also why this is not `async_register_admin_service`, the rule
+    monitoring's writes follow, which lets a call with no user through.
     """
     user_id = call.context.user_id
     if user_id is None:
@@ -907,43 +1113,12 @@ def _async_register_credential_services(hass: HomeAssistant) -> None:
 
         return candidates[0]
 
-    async def _async_rotate(entry: ConfigEntry) -> ServiceResponse:
-        host = str(entry.data[CONF_HOST])
-        token = str(entry.data.get(CONF_ACCESS_TOKEN, ""))
-        if not token:
-            raise ServiceValidationError(
-                "This SPAN panel has no stored access token. Reauthenticate before rotating.",
-                translation_domain=DOMAIN,
-                translation_key="rotate_credentials_no_token",
-            )
-
-        # Over the pinned CA where this entry has one. A credential-rotation
-        # service that delivered fresh secrets over unverified HTTP would undo
-        # the point of pinning at the one moment it matters most, so an entry
-        # whose stored CA no longer parses is refused rather than downgraded.
-        # (An entry that was never pinned is plaintext by design; that is the
-        # transport it has always used, and this service does not change it.)
+    async def _async_rotate_on_panel(
+        host: str, token: str, transport: PanelRestTransport, passphrase_only: bool
+    ) -> PassphraseRotation:
+        """Have the panel replace its passphrase and broker password, and return both."""
         try:
-            transport = panel_rest_transport(hass, entry.data, allow_plaintext_fallback=False)
-        except PanelCaUnusableError as err:
-            raise ServiceValidationError(
-                "The stored certificate authority for this SPAN panel cannot be "
-                "read, so the rotation would have to travel unencrypted. "
-                "Nothing was changed. Repair the panel's certificate authority, "
-                "then rotate again.",
-                translation_domain=DOMAIN,
-                translation_key="rotate_credentials_ca_unusable",
-            ) from err
-
-        # Read first, while the panel is known to be answering: it only chooses
-        # which recovery an unknown outcome describes, and fails open to the
-        # message every panel had before.
-        passphrase_only = registers_by_passphrase_only(
-            await async_read_hardware_version(hass, host, transport)
-        )
-
-        try:
-            rotation = await rotate_passphrase(
+            return await rotate_passphrase(
                 host,
                 token,
                 port=transport.port,
@@ -990,18 +1165,44 @@ def _async_register_credential_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"host": host},
             ) from err
 
-        # The hop passphrase is handed back to the caller and never stored: the
-        # entry keeps only what the integration needs, the broker password.
-        updated_data = dict(entry.data)
-        updated_data[CONF_EBUS_BROKER_PASSWORD] = rotation.ebus_broker_password
+    async def _async_rotate(entry: ConfigEntry) -> ServiceResponse:
+        host = str(entry.data[CONF_HOST])
+        token = str(entry.data.get(CONF_ACCESS_TOKEN, ""))
+        if not token:
+            raise ServiceValidationError(
+                "This SPAN panel has no stored access token. Reauthenticate before rotating.",
+                translation_domain=DOMAIN,
+                translation_key="rotate_credentials_no_token",
+            )
 
-        # Reload with the new password only, retrying while the broker may
-        # still be refusing it. Marked in progress first, so that a refusal in
-        # this window is not taken for a revoked credential and the options
-        # listener does not race a reload of its own.
+        # Over the pinned CA where this entry has one. A credential-rotation
+        # service that delivered fresh secrets over unverified HTTP would undo
+        # the point of pinning at the one moment it matters most, so an entry
+        # whose stored CA no longer parses is refused rather than downgraded.
+        # (An entry that was never pinned is plaintext by design; that is the
+        # transport it has always used, and this service does not change it.)
+        try:
+            transport = panel_rest_transport(hass, entry.data, allow_plaintext_fallback=False)
+        except PanelCaUnusableError as err:
+            raise ServiceValidationError(
+                "The stored certificate authority for this SPAN panel cannot be "
+                "read, so the rotation would have to travel unencrypted. "
+                "Nothing was changed. Repair the panel's certificate authority, "
+                "then rotate again.",
+                translation_domain=DOMAIN,
+                translation_key="rotate_credentials_ca_unusable",
+            ) from err
+
+        # Read first, while the panel is known to be answering: it only chooses
+        # which recovery an unknown outcome describes, and fails open to the
+        # message every panel had before.
+        passphrase_only = registers_by_passphrase_only(
+            await async_read_hardware_version(hass, host, transport)
+        )
+
+        # A reload that raises counts as not reconnected, so the response carrying
+        # the new passphrase still reaches the caller.
         async def _reload() -> bool:
-            # A reload that raises counts as not reconnected, so the response
-            # carrying the new passphrase still reaches the caller.
             try:
                 return await hass.config_entries.async_reload(entry.entry_id)
             except Exception:
@@ -1010,9 +1211,25 @@ def _async_register_credential_services(hass: HomeAssistant) -> None:
                 )
                 return False
 
+        # Marked in progress before the PUT, not after it: the panel replaces the
+        # broker password during the PUT, and a setup already under way then
+        # connects with the old one. Marked, that refusal is reported as not ready
+        # rather than taken for a revoked credential, which would open a reauth
+        # for one that is fine. Cleared on every way out.
         in_progress = hass.data.setdefault(_ROTATIONS_IN_PROGRESS, set())
         in_progress.add(entry.entry_id)
         try:
+            rotation = await _async_rotate_on_panel(host, token, transport, passphrase_only)
+
+            # The hop passphrase is handed back to the caller and never stored:
+            # the entry keeps only what the integration needs, the broker password.
+            updated_data = dict(entry.data)
+            updated_data[CONF_EBUS_BROKER_PASSWORD] = rotation.ebus_broker_password
+
+            # Reload with the new password only, retrying while the broker may
+            # still be refusing it. The write's own listener asks for a reload as
+            # well, and finds it applied once the first of these has set the entry
+            # up: the rotation takes the entry's setup lock in this same pass.
             hass.config_entries.async_update_entry(entry, data=updated_data)
             reconnected = await _reload()
             for delay in _ROTATION_RECONNECT_DELAYS_S:

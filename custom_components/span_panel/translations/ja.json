@@ -1,17 +1,20 @@
 {
   "config": {
     "abort": {
-      "already_configured": "スパンパネルがすでに設定されています。設定は一つのみです。",
+      "already_configured": "この SPAN Panel はすでに設定されています。",
       "cannot_connect": "スパンパネルへの接続に失敗しました",
       "host_not_set": "パネルのアドレスが設定されていません。セットアップをやり直してください。",
-      "no_devices_found": "ネットワーク上にデバイスが見つかりません",
       "no_host": "アドオンからホストアドレスが提供されませんでした。",
       "no_serial": "パネルのシリアル番号を特定できませんでした。",
+      "not_ipv4_address": "パネルは IPv4 以外のアドレスで検出されましたが、検出は IPv4 アドレスにのみ対応しています。IPv4 アドレスまたはホスト名を指定して、パネルを手動で追加してください。",
+      "not_span_panel": "このアドレスで v2 ファームウェアの SPAN パネルが応答しませんでした。パネルの電源が入っていて、接続できることを確認してください。",
+      "panel_firmware_flat": "このパネルは、以前のフラットな eBus スキーマを公開する spanos2 ファームウェアで動作しています。パネルのファームウェアを更新してから、もう一度お試しください。",
+      "reauth_failed": "その SPAN Panel はもう設定されていないため、再認証するものはありませんでした。",
       "reauth_successful": "認証できました",
-      "reconfigure_successful": "ホストが正常に更新されました。",
       "unique_id_mismatch": "このアドレスのパネルは異なるシリアル番号を持っています。再設定中に別のパネルに切り替えることはできません。",
       "v1_not_supported": "v1ファームウェアはサポートされていません。パネルのファームウェアをv2にアップグレードしてください。",
-      "feed_no_circuits": "上流のパネルにはまだ選択できる回路がありません。接続後にもう一度お試しください。"
+      "feed_no_circuits": "上流のパネルにはまだ選択できる回路がありません。接続後にもう一度お試しください。",
+      "no_devices_found": "追加するパネルがありません。SPAN アカウントにパネルがないか、どれも選択されていません。"
     },
     "error": {
       "ca_leaf_mismatch": "このパネルが提供する証明書は、パネルが公開した認証局で署名されていません。HTTPS ポートが正しいこと、接続が傍受されていないことを確認してから、もう一度お試しください。",
@@ -22,7 +25,9 @@
       "fqdn_registration_failed": "パネルにドメイン名を登録できなかったか、TLS証明書が時間内に更新されませんでした。",
       "host_required": "ホストが必要です",
       "https_port_is_plaintext": "ポート 80 は平文 HTTP のポートです。パネルが TLS を提供しているポートを入力してください — 移動されていなければ 443 です。",
+      "https_port_unreachable": "HTTPS ポート {https_port} で TLS 接続を確立できなかったため、パネルが公開した認証局と照合する証明書がありませんでした。パネルがそのポートで TLS を提供していることを確認してから（移動されていなければ 443 です）、もう一度お試しください。",
       "invalid_auth": "認証が無効です",
+      "panel_firmware_flat": "このパネルは、以前のフラットな eBus スキーマを公開する spanos2 ファームウェアで動作しています。パネルのファームウェアを更新してから、もう一度お試しください。",
       "panel_not_ready": "パネルはまだ Home Assistant を登録する準備ができていません。通常はまだ起動中であることが原因です。しばらく待ってから、もう一度お試しください。",
       "passphrase_unavailable": "パネルのパスフレーズがまだ利用できないため、パネルは認証情報を発行できません。入力したパスフレーズが間違っているという意味ではありません。数分待ってから、もう一度お試しください。",
       "rate_limited": "パネルが登録の試行を制限しています。{retry_after} 秒後にもう一度お試しください。",
@@ -62,9 +67,9 @@
           "entity_naming_pattern": "命名パターン"
         },
         "data_description": {
-          "entity_naming_pattern": "フレンドリ名はパネルの回路ラベルを使用します。タブベースの名前はブレーカータブ番号を使用し、安定したエンティティIDを提供します。"
+          "entity_naming_pattern": "どちらを選んでも、新しいエンティティのIDは作成時に一度だけ作られます。回路名は SPAN アプリでの回路名から、回路番号はブレーカーの位置から作られます。表示名はどちらの場合も SPAN アプリに従います。"
         },
-        "description": "Home Assistantでの回路関連エンティティの命名方法を選択してください。",
+        "description": "新しい回路エンティティのエンティティIDの作り方を選択してください。",
         "title": "回路エンティティの命名"
       },
       "choose_v2_auth": {
@@ -488,17 +493,38 @@
     "adopted_control_not_delivered": {
       "message": "{device}の{property}への書き込みをパネルに送信できませんでした: {reason}。キューに入れずに拒否したため、値は変わっておらず、後から変わることもありません。"
     },
+    "package_ratings_not_published": {
+      "message": "パネルはこの回路のブレーカー定格を公開していないため、SPAN アプリから定格をコピーできません。"
+    },
+    "package_ratings_no_service_rating": {
+      "message": "パネルがサービス定格を公開していないため、SPAN アプリからコピーした定格を確認できません。"
+    },
+    "package_ratings_not_arrived": {
+      "message": "パネルがこの回路の定格、ブレーカースペース、またはサービス定格を報告していないため、コピーした定格を確認できません。"
+    },
+    "package_ratings_panel_describes_breakers": {
+      "message": "このパネルは複数負荷ブレーカーの各回路をそれぞれの定格で公開し、電流モニタリングはメーターを共有する回路をそれらの定格で判定するため、SPAN アプリからコピーする定格はありません。"
+    },
+    "package_ratings_spaces": {
+      "message": "SPAN アプリから定格をコピーできるのは、ブレーカースペースを 1 つまたは 2 つ占める回路のみです。"
+    },
+    "package_ratings_not_two": {
+      "message": "SPAN アプリに表示される順に両方の定格を入力してください(20-30A なら [20, 30])。クリアするにはパネルの定格だけを入力します。"
+    },
+    "package_ratings_first_not_panel": {
+      "message": "最初の定格は、パネルがこの回路について公開している {panel_rating} A でなければなりません。SPAN アプリに表示される順に定格を入力してください。"
+    },
+    "package_ratings_above_service_rating": {
+      "message": "SPAN アプリからコピーした定格の合計が、パネルのサービス定格 {service_rating} A を超えています。"
+    },
+    "package_ratings_circuit_unknown": {
+      "message": "このパネルには、その ID の回路がありません。"
+    },
     "circuit_priority_failed": {
       "message": "{circuit}の優先度変更は拒否されました: {reason}。パネルには何も送信されていないため、優先度は変わっていません。"
     },
     "circuit_priority_not_delivered": {
       "message": "{circuit}の優先度変更をパネルに送信できませんでした: {reason}。キューに入れずに拒否したため、優先度は変わっていません。"
-    },
-    "circuit_setting_failed": {
-      "message": "{circuit} の {setting} の変更は拒否されました: {reason}。設定は変更されていません。"
-    },
-    "circuit_setting_not_delivered": {
-      "message": "{circuit} の {setting} の変更は反映されませんでした: {reason}。パネルは以前の設定のままです。"
     },
     "circuit_relay_failed": {
       "message": "{circuit}のブレーカー操作は拒否されました: {reason}。パネルには何も送信されていないため、ブレーカーの状態は変わっていません。"
@@ -567,13 +593,22 @@
       "message": "エンティティ {entity_id} は、設定エントリ {config_entry_id} とは別の SPAN Panel に属しています。config_entry_id を省略するか、エンティティ自身のパネルを指定してください。"
     },
     "monitoring_not_enabled": {
-      "message": "電流監視が有効なSPANパネルがありません。"
+      "message": "この SPAN Panel では電流監視がオフになっています。しきい値を変更する前にオンにしてください。"
+    },
+    "monitoring_panel_not_loaded": {
+      "message": "SPAN Panel が読み込まれていないため、電流監視とその判定に使う定格を読み取ることも変更することもできません。"
+    },
+    "monitoring_panel_unknown": {
+      "message": "設定エントリ {config_entry_id} を持つ SPAN Panel がないため、読み取りや変更ができる監視はありません。"
     },
     "panel_auth_failed": {
       "message": "SPAN Panelとの認証に失敗しました。再認証してください。"
     },
     "panel_connection_failed": {
       "message": "{host}のSPAN Panelへの接続に失敗しました。"
+    },
+    "panel_firmware_flat": {
+      "message": "SPAN Panel {panel} は、以前のフラットな eBus スキーマを公開する spanos2 ファームウェアで動作しています。パネルのファームウェアを更新すると、自動的に再接続されます"
     },
     "panel_not_ready": {
       "message": "SPAN Panelの準備ができていません。パネルがオンラインであることを確認してください。"
@@ -619,6 +654,12 @@
     },
     "unvalidated_hardware_no_model": {
       "message": "不明なモデルのハードウェアバージョン {version} は、このリリースで検証されていません。"
+    },
+    "circuit_setting_failed": {
+      "message": "{circuit} の {setting} の変更は拒否されました: {reason}。設定は変更されていません。"
+    },
+    "circuit_setting_not_delivered": {
+      "message": "{circuit} の {setting} の変更は反映されませんでした: {reason}。パネルは以前の設定のままです。"
     },
     "history_no_cloud_panels": {
       "message": "SPANのクラウド経由で接続された、またはSPANアカウントが連携されたSPANパネルが読み込まれていません。履歴のエクスポートにはどちらかが必要です。"
@@ -739,7 +780,7 @@
     "entity_naming_pattern": {
       "options": {
         "circuit_numbers": "回路番号（例：span_panel_circuit_15_power）",
-        "friendly_names": "フレンドリ名（例：span_panel_kitchen_outlets_power）"
+        "friendly_names": "回路名（例：span_panel_kitchen_outlets_power）"
       }
     },
     "history_resolution": {
@@ -763,7 +804,7 @@
       "fields": {
         "circuit_id": {
           "name": "回路",
-          "description": "回路電力センサーエンティティ。"
+          "description": "回路: その電流センサー、その回路の他のエンティティ、または回路 ID。"
         },
         "continuous_threshold_pct": {
           "name": "連続しきい値（%）",
@@ -797,7 +838,39 @@
       "fields": {
         "circuit_id": {
           "name": "回路",
-          "description": "回路電力センサーエンティティ。"
+          "description": "回路: その電流センサー、その回路の他のエンティティ、または回路 ID。"
+        },
+        "config_entry_id": {
+          "name": "設定エントリ",
+          "description": "オプションの設定エントリID。複数のSPANパネルが設定されている場合にのみ必要です。"
+        }
+      }
+    },
+    "set_circuit_package_ratings": {
+      "name": "回路のパッケージ定格の設定",
+      "description": "タンデムブレーカーの定格を SPAN アプリに表示される順にコピーし(20-30A なら [20, 30])、電流モニタリングが回路のスペースを両方のブレーカーの合計で判定するようにします。最初の定格はパネルがその回路について公開している定格でなければならず、パネルの定格だけを指定するとクリアされます。ブレーカー定格センサーは引き続きパネルの定格を表示します。ブレーカースペースを 1 つまたは 2 つ占める回路で、両方のブレーカーの合計がパネルのサービス定格以下の場合にのみ提供され、複数負荷ブレーカーの各回路をそれぞれの定格で公開するパネルでは提供されません。2 つのスペースにまたがる回路のコピーは保存されますが適用されません。パネルはその回路の 2 本の線の平均値しか報告せず、過負荷の線が隠れることがあるためです。",
+      "fields": {
+        "circuit_id": {
+          "name": "回路",
+          "description": "回路: その電流センサー、その回路の他のエンティティ、または回路 ID。"
+        },
+        "package_ratings_a": {
+          "name": "パッケージ定格 (A)",
+          "description": "SPAN アプリがこの回路について表示するとおりのブレーカー定格を、最初から最後まで整数のアンペアで指定します。20-30A なら [20, 30] です。最初の定格はパネルが公開している定格です。ブレーカースペースを 1 つまたは 2 つ占める回路でコピーできます。2 つのスペースにまたがる回路のコピーは保存されますが、パネルは 2 本の線の平均値しか報告しないため適用されません。"
+        },
+        "config_entry_id": {
+          "name": "設定エントリ",
+          "description": "オプションの設定エントリID。複数のSPANパネルが設定されている場合にのみ必要です。"
+        }
+      }
+    },
+    "clear_circuit_package_ratings": {
+      "name": "回路のパッケージ定格のクリア",
+      "description": "回路について SPAN アプリからコピーした定格を削除し、電流モニタリングがパネルの公開しているブレーカー定格で判定するように戻します。",
+      "fields": {
+        "circuit_id": {
+          "name": "回路",
+          "description": "回路: その電流センサー、その回路の他のエンティティ、または回路 ID。"
         },
         "config_entry_id": {
           "name": "設定エントリ",
@@ -1085,7 +1158,8 @@
         "abort": {
           "entry_gone": "その SPAN Panel はすでに設定されていません。",
           "ca_unreadable": "パネルの認証局を読み取れませんでした。パネルに到達できることを確認して、もう一度お試しください。",
-          "ca_leaf_mismatch": "このパネルが提供する証明書は、パネルが公開した認証局で署名されていません。そのため、その認証局は承認の対象として提示されず、何も変更されていません。HTTPS ポートが正しいこと、接続が傍受されていないことを確認してから、もう一度お試しください。"
+          "ca_leaf_mismatch": "このパネルが提供する証明書は、パネルが公開した認証局で署名されていません。そのため、その認証局は承認の対象として提示されず、何も変更されていません。HTTPS ポートが正しいこと、接続が傍受されていないことを確認してから、もう一度お試しください。",
+          "broker_port_unreachable": "パネルのブローカーポート {broker_port} で TLS 接続を確立できなかったため、パネルが公開した認証局を、パネルが提供する証明書と照合できませんでした。そのため、その認証局は承認の対象として提示されず、何も変更されていません。パネルに到達でき、電源が入っていることを確認してから、もう一度お試しください。"
         }
       }
     },
@@ -1101,7 +1175,8 @@
         "abort": {
           "entry_gone": "その SPAN Panel はもう設定されていません。",
           "ca_unreadable": "パネルの認証局を読み取れませんでした。パネルに到達できることを確認して、もう一度お試しください。",
-          "ca_leaf_mismatch": "このパネルが提示する証明書は、パネルが公開した認証局によって署名されていないため、その認証局は承認対象として提示されず、何も変更されていません。HTTPS ポートが正しいこと、接続を傍受するものがないことを確認して、もう一度お試しください。"
+          "ca_leaf_mismatch": "このパネルが提示する証明書は、パネルが公開した認証局によって署名されていないため、その認証局は承認対象として提示されず、何も変更されていません。HTTPS ポートが正しいこと、接続を傍受するものがないことを確認して、もう一度お試しください。",
+          "broker_port_unreachable": "パネルのブローカーポート {broker_port} で TLS 接続を確立できなかったため、パネルが公開した認証局を、パネルが提供する証明書と照合できませんでした。そのため、その認証局は承認の対象として提示されず、何も変更されていません。パネルに到達でき、電源が入っていることを確認してから、もう一度お試しください。"
         }
       }
     },
@@ -1124,6 +1199,18 @@
     "unvalidated_hardware_no_model": {
       "title": "SPAN Panel のハードウェアはこのリリースで検証されていません",
       "description": "不明なモデルのハードウェアバージョン {version} は、このリリースで検証されていません。セットアップは停止し、このパネルのエンティティは作成されません。"
+    },
+    "panel_firmware_flat": {
+      "title": "SPAN Panel のファームウェアの更新が必要です",
+      "description": "{panel} は spanos2 ファームウェアで動作しています。このファームウェアが公開する以前のフラットな eBus スキーマは、この統合ではサポートされなくなりました。パネルのファームウェアを更新してください。更新後、パネルは自動的に再接続されます。"
+    },
+    "circuit_devices_converted": {
+      "title": "SPAN Panel の回路がそれぞれ独自のデバイスになりました",
+      "description": "{panel} の各回路は、パネルの下にある独自のデバイスになりました。デバイスの名前は SPAN アプリでの回路名で、そのエンティティには Power のように測定対象の名前が付きます。エンティティIDは変更されていないため、エンティティIDを使用するオートメーション、スクリプト、ダッシュボードは引き続き動作します。\n\n**変更された表示名:**\n\n{renamed}\n\n**回路のデバイスに移動されたエリア**（回路のエンティティは 1 つのエリアを共有するようになりました）:\n\n{area_changes}\n\n**エリアをそのまま残した回路**（ブレーカースイッチにエリアがないため）。これらの回路のエンティティは回路名なしで表示されます。回路名を戻すには、回路のデバイスにエリアを設定し、エンティティ自体のエリアを解除してください。その場合、ブレーカースイッチもそのエリアに入り、エリア全体をオフにする操作の対象になることに注意してください。\n\n{circuits_left_in_areas}\n\n`device_name` や `device_entities` など、エンティティのデバイスを読み取るテンプレートは、パネルではなく回路のデバイスを参照するようになりました。内容を確認したら、この通知を無視してください。"
+    },
+    "breaker_switch_in_area": {
+      "title": "SPAN Panel のブレーカースイッチがエリアに入りました",
+      "description": "{switch} は、デバイスが {area} にある回路の新しいブレーカースイッチであるため、このスイッチも {area} に入っています。{area} のすべてをオフにするなど、エリア全体に対する操作で、このブレーカーがオフになるようになりました。そうした操作の対象から外すには、スイッチに別の独自のエリアを設定するか、回路のデバイスからエリアを解除してください。内容を確認したら、この通知を無視してください。"
     },
     "cloud_fields_unavailable": {
       "title": "SPAN クラウドでは利用できません",

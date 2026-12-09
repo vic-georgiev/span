@@ -28,14 +28,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.httpx_client import get_async_client
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from span_panel_api.exceptions import (
     SpanPanelConnectionError,
     SpanPanelTLSVerificationError,
     SpanPanelValidationError,
 )
 
-from custom_components.span_panel import async_remove_entry, async_setup_entry
+from custom_components.span_panel import async_setup_entry
 from custom_components.span_panel.ca_repairs import (
     ca_changed_issue_id,
     ca_unusable_issue_id,
@@ -56,6 +56,7 @@ from custom_components.span_panel.const import (
 from custom_components.span_panel.leaf_repairs import leaf_name_mismatch_issue_id
 
 from .factories import SpanPanelSnapshotFactory
+from .helpers import ensure_device_registered_stand_in
 
 PEM = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
 OTHER_PEM = "-----BEGIN CERTIFICATE-----\nb3RoZXI=\n-----END CERTIFICATE-----\n"
@@ -90,6 +91,7 @@ def _happy_client() -> MagicMock:
 def _happy_coordinator() -> MagicMock:
     coordinator = MagicMock()
     coordinator.async_config_entry_first_refresh = AsyncMock()
+    coordinator.package_rating_manager.async_load = AsyncMock()
     coordinator.async_setup_streaming = AsyncMock()
     coordinator.data = SpanPanelSnapshotFactory.create(serial_number=SERIAL)
     return coordinator
@@ -109,7 +111,7 @@ def _full_setup(client: MagicMock, hass: HomeAssistant) -> Iterator[MagicMock]:
         ),
         patch(
             "custom_components.span_panel.ensure_device_registered",
-            AsyncMock(return_value="panel-device-id"),
+            AsyncMock(side_effect=ensure_device_registered_stand_in),
         ),
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(hass.config_entries, "async_update_entry"),
@@ -135,7 +137,7 @@ class TestThePinReachesTheRuntimeClient:
             ),
             _full_setup(client, hass) as mock_client_cls,
         ):
-            assert await async_setup_entry(hass, entry) is True
+            await async_setup_entry(hass, entry)
 
         kwargs = mock_client_cls.call_args.kwargs
         assert kwargs["ssl_context"] is context
@@ -160,7 +162,7 @@ class TestThePinReachesTheRuntimeClient:
             ),
             _full_setup(client, hass) as mock_client_cls,
         ):
-            assert await async_setup_entry(hass, entry) is True
+            await async_setup_entry(hass, entry)
 
         assert mock_client_cls.call_args.kwargs["panel_https_port"] == 8443
 
@@ -172,7 +174,7 @@ class TestThePinReachesTheRuntimeClient:
         client = _happy_client()
 
         with _full_setup(client, hass) as mock_client_cls:
-            assert await async_setup_entry(hass, entry) is True
+            await async_setup_entry(hass, entry)
 
         kwargs = mock_client_cls.call_args.kwargs
         assert kwargs["ssl_context"] is None
@@ -504,6 +506,7 @@ class TestFailingClosed:
         registry.async_get_or_create(
             DOMAIN,
             rest_tls_untrusted_issue_id(entry.entry_id),
+            config_entry_id=entry.entry_id,
             is_fixable=False,
             is_persistent=True,
             severity=ir.IssueSeverity.ERROR,
@@ -512,6 +515,7 @@ class TestFailingClosed:
         registry.async_get_or_create(
             DOMAIN,
             ca_unusable_issue_id(entry.entry_id),
+            config_entry_id=entry.entry_id,
             is_fixable=True,
             is_persistent=True,
             severity=ir.IssueSeverity.ERROR,
@@ -526,7 +530,7 @@ class TestFailingClosed:
             ),
             _full_setup(client, hass),
         ):
-            assert await async_setup_entry(hass, entry) is True
+            await async_setup_entry(hass, entry)
 
         assert (
             registry.async_get_issue(DOMAIN, rest_tls_untrusted_issue_id(entry.entry_id)) is None
@@ -535,10 +539,16 @@ class TestFailingClosed:
 
 
 class TestRemovalLeavesNothingBehind:
-    """Core deletes no issues when an entry is removed; the CA family goes here."""
+    """The CA family goes with its entry, whether or not its issues are linked to it."""
 
+    @pytest.mark.unlinked_issues_allowed
     async def test_removing_the_entry_clears_its_ca_repairs(self, hass: HomeAssistant) -> None:
-        """Persistent issues especially: nothing else can clear one whose entry is gone."""
+        """Raised unlinked, as a release before issues were linked raised them.
+
+        Home Assistant never deletes an unlinked issue, so removal sweeps them;
+        the persistent ones most of all, which nothing else can clear once the
+        entry is gone.
+        """
         entry = _entry(hass, **{CONF_PANEL_CA_PEM: PEM})
         registry = ir.async_get(hass)
         for issue_id, fixable in (
@@ -556,11 +566,7 @@ class TestRemovalLeavesNothingBehind:
                 translation_key="panel_ca_changed",
             )
 
-        with (
-            patch("custom_components.span_panel.async_forget_announcements", AsyncMock()),
-            patch("custom_components.span_panel.async_forget", AsyncMock()),
-        ):
-            await async_remove_entry(hass, entry)
+        assert await hass.config_entries.async_remove(entry.entry_id) == {"require_restart": False}
 
         for issue_id in (
             ca_changed_issue_id(entry.entry_id),

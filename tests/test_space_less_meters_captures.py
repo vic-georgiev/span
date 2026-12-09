@@ -8,9 +8,9 @@ every expectation is read from the same capture's published values.
 from __future__ import annotations
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
-from pytest_homeassistant_custom_component.typing import WebSocketGenerator
+from pytest_homeassistant.typing import WebSocketGenerator
 
 from custom_components.span_panel.const import DOMAIN
 from custom_components.span_panel.current_monitor import CurrentMonitor
@@ -145,7 +145,9 @@ async def test_a_space_less_meter_never_looks_like_a_breaker(
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     topology = await _topology(hass, hass_ws_client, entry)
     assert isinstance(topology, dict)
-    monitor = CurrentMonitor(hass, entry)
+    monitor = CurrentMonitor(
+        hass, entry, runtime.coordinator.package_rating_manager, runtime.coordinator.data
+    )
     monitor.process_snapshot(runtime.coordinator.data)
     monitored = monitor.get_monitoring_status()["circuits"]
 
@@ -162,7 +164,9 @@ async def test_a_space_less_meter_never_looks_like_a_breaker(
         for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
             if meter in entity.unique_id:
                 assert entity.domain == "sensor", entity.entity_id
-                assert entity.original_name and entity.original_name.startswith(label), entity
+                assert entity.device_id is not None, entity.entity_id
+                device = dr.async_get(hass).async_get(entity.device_id)
+                assert device is not None and device.name == label, entity.entity_id
 
         row = topology["circuits"][meter]
         assert (row["always_on"], row["is_never_backup"]) == (None, None)
