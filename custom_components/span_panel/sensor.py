@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import logging
 from typing import Final
 
@@ -15,9 +14,8 @@ from span_panel_api import SpanPanelSnapshot
 
 from .adoption import create_adopted_sensors
 from .const import (
-    API_VERSION_CLOUD,
-    CONF_API_VERSION,
     CONF_DEVICE_NAME,
+    DOMAIN,
     ENABLE_PANEL_NET_ENERGY_SENSORS,
     USE_CIRCUIT_NUMBERS,
 )
@@ -166,6 +164,21 @@ async def async_setup_entry(
         raise
 
 
+def _enable_feedthrough_power(hass: HomeAssistant, power: list[SpanPanelPowerSensor]) -> None:
+    """Switch Feedthrough Power on where an earlier release registered it off.
+
+    It was off by default; the House shows it. One the user switched off stays off.
+    """
+    registry = er.async_get(hass)
+    for sensor in power:
+        if sensor.entity_description.key != "feedthroughPowerW" or sensor.unique_id is None:
+            continue
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, sensor.unique_id)
+        entry = registry.async_get(entity_id) if entity_id else None
+        if entry is not None and entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
+            registry.async_update_entity(entry.entity_id, disabled_by=None)
+
+
 def create_panel_sensors(
     coordinator: SpanPanelCoordinator,
     snapshot: SpanPanelSnapshot,
@@ -179,20 +192,9 @@ def create_panel_sensors(
         for description in PANEL_DATA_STATUS_SENSORS
     ]
 
-    # Add panel power sensors. Feed-through power is off by default because the
-    # local API's figure is unreliable (#234); over SPAN's cloud it is SPAN's own
-    # meter, the one the app shows on the lugs, so a cloud panel has it on.
-    cloud = config_entry.data.get(CONF_API_VERSION) == API_VERSION_CLOUD
-    entities.extend(
-        SpanPanelPowerSensor(
-            coordinator,
-            replace(description, entity_registry_enabled_default=True)
-            if cloud and description.key == "feedthroughPowerW"
-            else description,
-            snapshot,
-        )
-        for description in PANEL_POWER_SENSORS
-    )
+    power = [SpanPanelPowerSensor(coordinator, d, snapshot) for d in PANEL_POWER_SENSORS]
+    entities.extend(power)
+    _enable_feedthrough_power(coordinator.hass, power)
 
     # Add panel energy sensors
     # Filter out net energy sensors if disabled

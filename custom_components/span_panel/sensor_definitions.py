@@ -7,10 +7,10 @@ This file contains sensor definitions for all native integration sensors:
 - Circuit power and energy sensors
 - Battery sensor
 
-Disabled by default from 2.1.0, because the SPAN API's own values are unreliable
-(#234): Feedthrough Power, Feedthrough Produced Energy, Feedthrough Consumed
-Energy, Downstream L1 Current, Downstream L2 Current. The default applies at
-first registration only, so existing installs keep them.
+Disabled by default, because the SPAN API's own values are unreliable (#234):
+Feedthrough Produced Energy, Feedthrough Consumed Energy, Downstream L1 Current,
+Downstream L2 Current. Feedthrough Power is on: the House shows it, and it agrees
+with the fed panel's own meter.
 """
 
 from __future__ import annotations
@@ -1060,8 +1060,6 @@ PANEL_POWER_SENSORS: tuple[
     SpanPanelDataSensorEntityDescription(
         key="feedthroughPowerW",
         field_path="panel.feedthrough_power_w",
-        # Unreliable in the SPAN API; see the module docstring (#234).
-        entity_registry_enabled_default=False,
         translation_key="feedthrough_power",
         native_unit_of_measurement=UnitOfPower.WATT,
         state_class=SensorStateClass.MEASUREMENT,

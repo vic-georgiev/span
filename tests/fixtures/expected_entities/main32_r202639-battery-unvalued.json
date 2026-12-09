@@ -1715,13 +1715,13 @@
     "span_nt-9874-s7rxt_feed_through_power": {
       "device": "nt-9874-s7rxt",
       "device_class": "power",
-      "disabled_by": "integration",
+      "disabled_by": null,
       "entity_category": null,
       "entity_id": "sensor.span_panel_feed_through_power",
       "hidden_by": null,
       "original_name": "Feed Through Power",
       "platform": "sensor",
-      "state": null,
+      "state": "2700.6",
       "state_class": "measurement",
       "translation_key": "feedthrough_power",
       "unit_of_measurement": "W"
