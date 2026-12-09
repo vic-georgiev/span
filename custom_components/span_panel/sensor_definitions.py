@@ -7,10 +7,9 @@ This file contains sensor definitions for all native integration sensors:
 - Circuit power and energy sensors
 - Battery sensor
 
-Disabled by default, because the SPAN API's own values are unreliable (#234):
-Feedthrough Produced Energy, Feedthrough Consumed Energy, Downstream L1 Current,
-Downstream L2 Current. Feedthrough Power is on: the House shows it, and it agrees
-with the fed panel's own meter.
+The feed-through sensors upstream turns off as unreliable (#234) are on here, so
+the House can show them and they can be watched against the fed panel's own
+meters; so are the battery's details. The set: `ENABLED_HERE`.
 """
 
 from __future__ import annotations
@@ -307,7 +306,6 @@ UPSTREAM_L1_CURRENT_SENSOR: SpanPanelDataSensorEntityDescription = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
         suggested_display_precision=2,
         value_fn=lambda s: s.upstream_l1_current_a,
     )
@@ -322,7 +320,6 @@ UPSTREAM_L2_CURRENT_SENSOR: SpanPanelDataSensorEntityDescription = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
         suggested_display_precision=2,
         value_fn=lambda s: s.upstream_l2_current_a,
     )
@@ -332,8 +329,6 @@ DOWNSTREAM_L1_CURRENT_SENSOR: SpanPanelDataSensorEntityDescription = (
     SpanPanelDataSensorEntityDescription(
         key="downstream_l1_current",
         field_path="panel.downstream_l1_current_a",
-        # Unreliable in the SPAN API; see the module docstring (#234).
-        entity_registry_enabled_default=False,
         translation_key="downstream_l1_current",
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -348,8 +343,6 @@ DOWNSTREAM_L2_CURRENT_SENSOR: SpanPanelDataSensorEntityDescription = (
     SpanPanelDataSensorEntityDescription(
         key="downstream_l2_current",
         field_path="panel.downstream_l2_current_a",
-        # Unreliable in the SPAN API; see the module docstring (#234).
-        entity_registry_enabled_default=False,
         translation_key="downstream_l2_current",
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -859,7 +852,6 @@ BESS_METADATA_SENSORS: tuple[
         field_path="battery.part_number",
         translation_key="bess_part_number",
         entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
         value_fn=lambda b: b.part_number,
     ),
     SpanBessMetadataSensorEntityDescription(
@@ -882,7 +874,6 @@ BESS_METADATA_SENSORS: tuple[
         translation_key="bess_nameplate_capacity",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
         value_fn=lambda b: b.nameplate_capacity_kwh,
     ),
     SpanBessMetadataSensorEntityDescription(
@@ -918,7 +909,6 @@ BESS_TELEMETRY_SENSORS: tuple[
         translation_key="bess_communication_state",
         device_class=SensorDeviceClass.ENUM,
         entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
         options=["ok", "degraded", "lost", "unknown"],
         value_fn=lambda b: None if b.communication_state is None else b.communication_state.lower(),
     ),
@@ -1183,8 +1173,6 @@ PANEL_ENERGY_SENSORS: tuple[
         energy_role=EnergyRole.PRODUCED,
         panel_meter=PanelMeter.FEEDTHROUGH,
         field_path="panel.feedthrough_energy_produced_wh",
-        # Unreliable in the SPAN API; see the module docstring (#234).
-        entity_registry_enabled_default=False,
         translation_key="feedthrough_produced_energy",
         native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
         state_class=SensorStateClass.TOTAL,
@@ -1197,8 +1185,6 @@ PANEL_ENERGY_SENSORS: tuple[
         energy_role=EnergyRole.CONSUMED,
         panel_meter=PanelMeter.FEEDTHROUGH,
         field_path="panel.feedthrough_energy_consumed_wh",
-        # Unreliable in the SPAN API; see the module docstring (#234).
-        entity_registry_enabled_default=False,
         translation_key="feedthrough_consumed_energy",
         native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
         state_class=SensorStateClass.TOTAL,
@@ -1231,7 +1217,6 @@ PANEL_ENERGY_SENSORS: tuple[
         state_class=SensorStateClass.TOTAL,
         suggested_display_precision=2,
         device_class=SensorDeviceClass.ENERGY,
-        entity_registry_enabled_default=False,
         value_fn=_FEEDTHROUGH_NET_ENERGY.value,
     ),
 )
@@ -1482,3 +1467,22 @@ def sensor_descriptions_by_field_path() -> dict[str, SensorEntityDescription]:
     for field_path, description in iter_source_field_declarations(all_sensor_descriptions()):
         by_field_path.setdefault(field_path, description)
     return by_field_path
+
+
+# Sensors off by default upstream and on here. An entry an earlier release
+# registered off is switched on once, by `sensor.enable_registered_off`.
+ENABLED_HERE: Final = frozenset(
+    {
+        "feedthroughPowerW",
+        "upstream_l1_current",
+        "upstream_l2_current",
+        "downstream_l1_current",
+        "downstream_l2_current",
+        "feedthroughEnergyProducedWh",
+        "feedthroughEnergyConsumedWh",
+        "feedthroughNetEnergyWh",
+        "part_number",
+        "nameplate_capacity",
+        "communication_state",
+    }
+)
