@@ -229,6 +229,11 @@ def evse_device_identifier(panel_identifier: str, node_id: str) -> str:
     return f"{panel_identifier}_{SUB_DEVICE_EVSE}_{node_id}"
 
 
+def _product_name(vendor: str | None, model: str | None) -> str | None:
+    """`vendor model`, or None unless the device reports both."""
+    return f"{vendor} {model}" if vendor and model else None
+
+
 def bess_device_info(
     panel_identifier: str,
     battery: SpanBatterySnapshot,
@@ -242,10 +247,10 @@ def bess_device_info(
     serial this sub-device namespaces its own identity under, `panel_device_id`
     is the registry id it links to.
     """
-    name = f"{panel_name} Battery"
     return DeviceInfo(
         identifiers={(DOMAIN, bess_device_identifier(panel_identifier))},
-        name=name,
+        # The product, as the battery reports it ("Tesla Powerwall 3").
+        name=_product_name(battery.vendor_name, battery.model) or f"{panel_name} Battery",
         manufacturer=battery.vendor_name or "Unknown",
         # `model` is the human designation, which the BESS publishes as `info/model`.
         model=battery.model or "Battery Storage",
@@ -277,7 +282,8 @@ def mid_device_info(
     """
     return DeviceInfo(
         identifiers={(DOMAIN, mid_device_identifier(panel_identifier))},
-        name=f"{panel_name} Microgrid Interconnect",
+        name=_product_name(mid.vendor_name, mid.model or "Microgrid Interconnect")
+        or f"{panel_name} Microgrid Interconnect",
         manufacturer=mid.vendor_name or "Unknown",
         model=mid.model or "Microgrid Interconnect Device",
         serial_number=mid.serial_number,

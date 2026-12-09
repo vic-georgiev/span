@@ -243,7 +243,7 @@ class TestBessDeviceInfo:
             "sp3-242424-001", battery, "My Panel", panel_device_id="panel-device-id"
         )
         assert info.identifiers == {(DOMAIN, "sp3-242424-001_bess")}
-        assert info.name == "My Panel Battery"
+        assert info.name == "Tesla Powerwall 2"  # the product it reports
         assert info.manufacturer == "Tesla"
         assert info.model == "Powerwall 2"
         assert info.serial_number == "TW-001"

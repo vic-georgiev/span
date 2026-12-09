@@ -490,7 +490,7 @@
     },
     "xg-1334-066e8_mid": {
       "entities": {
-        "sensor.span_panel_microgrid_interconnect_grid_state": {
+        "sensor.lucid_microgrid_interconnect_grid_state": {
           "domain": "sensor",
           "original_name": "Grid State",
           "unique_id": "span_xg-1334-066e8_mid_mid_grid_state"
@@ -498,7 +498,7 @@
       },
       "manufacturer": "Lucid",
       "model": "Microgrid Interconnect Device",
-      "name": "Span Panel Microgrid Interconnect",
+      "name": "Lucid Microgrid Interconnect",
       "serial_number": "0751202395-uex",
       "sw_version": null,
       "type": "mid"
