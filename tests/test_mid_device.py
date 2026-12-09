@@ -86,7 +86,7 @@ def test_the_mid_becomes_its_own_device_hung_off_the_panel() -> None:
     )
 
     assert info.identifiers == {("span_panel", "sim-40t-001_mid")}
-    assert info.name == "SPAN Panel Microgrid Interconnect"
+    assert info.name == "Span Microgrid Interconnect"  # named by vendor
     assert info.manufacturer == "Span"
     assert info.serial_number == "SIM-BESS-40T-001-mid"
     assert info.via_device_id == "panel-device-id"

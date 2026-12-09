@@ -488,8 +488,8 @@
   "monitoring_rating_offered": false,
   "panel_device_id": "xg-4932-86brs",
   "panel_entities": {
-    "battery_level": "sensor.span_panel_battery_battery_level",
-    "battery_power": "sensor.span_panel_battery_battery_power",
+    "battery_level": "sensor.tesla_powerwall_3_battery_level",
+    "battery_power": "sensor.tesla_powerwall_3_battery_power",
     "current_power": "sensor.span_panel_current_power",
     "dsm_state": "sensor.span_panel_dsm_grid_state",
     "feedthrough_power": "sensor.span_panel_feed_through_power",
@@ -510,62 +510,62 @@
   "sub_devices": {
     "xg-4932-86brs_bess": {
       "entities": {
-        "binary_sensor.span_panel_battery_bess_connected": {
+        "binary_sensor.tesla_powerwall_3_bess_connected": {
           "domain": "binary_sensor",
           "original_name": "BESS Connected",
           "unique_id": "span_xg-4932-86brs_bess_connected"
         },
-        "sensor.span_panel_battery_battery_level": {
+        "sensor.tesla_powerwall_3_battery_level": {
           "domain": "sensor",
           "original_name": "Battery Level",
           "unique_id": "span_xg-4932-86brs_storage_battery_percentage"
         },
-        "sensor.span_panel_battery_battery_power": {
+        "sensor.tesla_powerwall_3_battery_power": {
           "domain": "sensor",
           "original_name": "Battery Power",
           "unique_id": "span_xg-4932-86brs_battery_power"
         },
-        "sensor.span_panel_battery_communication_state": {
+        "sensor.tesla_powerwall_3_communication_state": {
           "domain": "sensor",
           "original_name": "Communication State",
           "unique_id": "span_xg-4932-86brs_bess_communication_state"
         },
-        "sensor.span_panel_battery_firmware_version": {
+        "sensor.tesla_powerwall_3_firmware_version": {
           "domain": "sensor",
           "original_name": "Firmware Version",
           "unique_id": "span_xg-4932-86brs_bess_firmware_version"
         },
-        "sensor.span_panel_battery_meter_power": {
+        "sensor.tesla_powerwall_3_meter_power": {
           "domain": "sensor",
           "original_name": "Meter Power",
           "unique_id": "span_xg-4932-86brs_bess_meter_power"
         },
-        "sensor.span_panel_battery_model": {
+        "sensor.tesla_powerwall_3_model": {
           "domain": "sensor",
           "original_name": "Model",
           "unique_id": "span_xg-4932-86brs_bess_model"
         },
-        "sensor.span_panel_battery_nameplate_capacity": {
+        "sensor.tesla_powerwall_3_nameplate_capacity": {
           "domain": "sensor",
           "original_name": "Nameplate Capacity",
           "unique_id": "span_xg-4932-86brs_bess_nameplate_capacity"
         },
-        "sensor.span_panel_battery_part_number": {
+        "sensor.tesla_powerwall_3_part_number": {
           "domain": "sensor",
           "original_name": "Part Number",
           "unique_id": "span_xg-4932-86brs_bess_part_number"
         },
-        "sensor.span_panel_battery_serial_number": {
+        "sensor.tesla_powerwall_3_serial_number": {
           "domain": "sensor",
           "original_name": "Serial Number",
           "unique_id": "span_xg-4932-86brs_bess_serial_number"
         },
-        "sensor.span_panel_battery_state_of_energy": {
+        "sensor.tesla_powerwall_3_state_of_energy": {
           "domain": "sensor",
           "original_name": "State of Energy",
           "unique_id": "span_xg-4932-86brs_bess_soe_kwh"
         },
-        "sensor.span_panel_battery_vendor": {
+        "sensor.tesla_powerwall_3_vendor": {
           "domain": "sensor",
           "original_name": "Vendor",
           "unique_id": "span_xg-4932-86brs_bess_vendor"
@@ -573,7 +573,7 @@
       },
       "manufacturer": "Tesla",
       "model": "Powerwall 3",
-      "name": "Span Panel Battery",
+      "name": "Tesla Powerwall 3",
       "serial_number": "tg083827807xtx",
       "sw_version": null,
       "type": "bess"
@@ -660,7 +660,7 @@
     },
     "xg-4932-86brs_mid": {
       "entities": {
-        "sensor.span_panel_microgrid_interconnect_grid_state": {
+        "sensor.tesla_microgrid_interconnect_grid_state": {
           "domain": "sensor",
           "original_name": "Grid State",
           "unique_id": "span_xg-4932-86brs_mid_mid_grid_state"
@@ -668,7 +668,7 @@
       },
       "manufacturer": "Tesla",
       "model": "Microgrid Interconnect Device",
-      "name": "Span Panel Microgrid Interconnect",
+      "name": "Tesla Microgrid Interconnect",
       "serial_number": "tg638755243wpt-hre",
       "sw_version": null,
       "type": "mid"

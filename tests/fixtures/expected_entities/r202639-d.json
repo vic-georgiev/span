@@ -55,7 +55,7 @@
       "hw_version": null,
       "manufacturer": "Lucid",
       "model": "Microgrid Interconnect Device",
-      "name": "Span Panel Microgrid Interconnect",
+      "name": "Lucid Microgrid Interconnect",
       "serial_number": "0751202395-uex",
       "sw_version": null,
       "via_device": "xg-1334-066e8"
@@ -1257,7 +1257,7 @@
       "device_class": "enum",
       "disabled_by": null,
       "entity_category": "diagnostic",
-      "entity_id": "sensor.span_panel_microgrid_interconnect_grid_state",
+      "entity_id": "sensor.lucid_microgrid_interconnect_grid_state",
       "hidden_by": null,
       "original_name": "Grid State",
       "platform": "sensor",
