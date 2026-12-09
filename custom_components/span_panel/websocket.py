@@ -208,7 +208,7 @@ def handle_house(
 
     def visit(serial: str, depth: int) -> None:
         panel = panels[serial]
-        device = device_registry.async_get_device(identifiers={(DOMAIN, serial)})
+        device = device_registry.async_get_device_by_identifier((DOMAIN, serial), panel.entry_id)
         panel_entities = _build_panel_entity_map(serial, entity_registry, panel.entry_id)
         feed = feeds[serial]
         ordered.append(
