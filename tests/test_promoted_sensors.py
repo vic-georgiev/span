@@ -292,14 +292,14 @@ class TestBessMetadataSensorDefinitions:
         desc = next(d for d in BESS_METADATA_SENSORS if d.key == "part_number")
         assert desc.value_fn(battery) == "830-01234-01"
 
-    def test_part_number_is_disabled_by_default(self):
-        """A new entity on an existing install must not appear uninvited.
+    def test_part_number_is_enabled_by_default(self):
+        """On here, where the battery's details are wanted (`ENABLED_HERE`).
 
         Asserted separately from the value function so a flip of this flag names
         itself in the failure rather than hiding inside a value test.
         """
         desc = next(d for d in BESS_METADATA_SENSORS if d.key == "part_number")
-        assert desc.entity_registry_enabled_default is False
+        assert desc.entity_registry_enabled_default is True
 
     def test_serial_number_value_function(self):
         battery = SpanBatterySnapshotFactory.create(serial_number="BESS-12345")
@@ -316,7 +316,7 @@ class TestBessMetadataSensorDefinitions:
         desc = next(d for d in BESS_METADATA_SENSORS if d.key == "nameplate_capacity")
         assert desc.value_fn(battery) == 13.5
         assert desc.device_class is None
-        assert desc.entity_registry_enabled_default is False
+        assert desc.entity_registry_enabled_default is True
 
     def test_soe_kwh_value_function(self):
         battery = SpanBatterySnapshotFactory.create(soe_kwh=10.2)

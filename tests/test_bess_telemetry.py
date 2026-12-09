@@ -707,14 +707,14 @@ def test_the_power_sensor_is_a_watt_measurement_enabled_by_default() -> None:
     assert description.entity_category is not EntityCategory.DIAGNOSTIC
 
 
-def test_the_communication_sensor_is_a_diagnostic_off_by_default() -> None:
-    """A fault signal: interesting when something is wrong, noise on a device card
-    the rest of the time."""
+def test_the_communication_sensor_is_a_diagnostic_on_by_default() -> None:
+    """A fault signal, kept as a diagnostic; on here, where the battery's details
+    are wanted (`ENABLED_HERE`)."""
     description = next(d for d in BESS_TELEMETRY_SENSORS if d.key == COMMS_KEY)
 
     assert description.device_class is SensorDeviceClass.ENUM
     assert description.entity_category is EntityCategory.DIAGNOSTIC
-    assert description.entity_registry_enabled_default is False
+    assert description.entity_registry_enabled_default is True
 
 
 def test_the_declared_unit_matches_what_the_bess_declares() -> None:

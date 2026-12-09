@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import logging
 from typing import Final
 
+from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -46,6 +48,7 @@ from .sensor_definitions import (
     DECLARED_PANEL_READINGS,
     DOWNSTREAM_L1_CURRENT_SENSOR,
     DOWNSTREAM_L2_CURRENT_SENSOR,
+    ENABLED_HERE,
     EVSE_SENSORS,
     GRID_POWER_FLOW_SENSOR,
     L1_VOLTAGE_SENSOR,
@@ -123,6 +126,7 @@ async def async_setup_entry(
 
         # Create all native sensors (panel, circuit, and battery sensors)
         entities = create_native_sensors(coordinator, snapshot, config_entry)
+        enable_registered_off(hass, entities)
 
         # Readings from devices this integration models nothing for. Appended
         # rather than merged into `create_native_sensors`: those are curated
@@ -164,16 +168,16 @@ async def async_setup_entry(
         raise
 
 
-def _enable_feedthrough_power(hass: HomeAssistant, power: list[SpanPanelPowerSensor]) -> None:
-    """Switch Feedthrough Power on where an earlier release registered it off.
+def enable_registered_off(hass: HomeAssistant, entities: Iterable[SensorEntity]) -> None:
+    """Switch on, once, a sensor in `ENABLED_HERE` an earlier release registered off.
 
-    It was off by default; the House shows it. One the user switched off stays off.
+    One the user switched off stays off.
     """
     registry = er.async_get(hass)
-    for sensor in power:
-        if sensor.entity_description.key != "feedthroughPowerW" or sensor.unique_id is None:
+    for entity in entities:
+        if entity.entity_description.key not in ENABLED_HERE or entity.unique_id is None:
             continue
-        entity_id = registry.async_get_entity_id("sensor", DOMAIN, sensor.unique_id)
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, entity.unique_id)
         entry = registry.async_get(entity_id) if entity_id else None
         if entry is not None and entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
             registry.async_update_entity(entry.entity_id, disabled_by=None)
@@ -192,9 +196,7 @@ def create_panel_sensors(
         for description in PANEL_DATA_STATUS_SENSORS
     ]
 
-    power = [SpanPanelPowerSensor(coordinator, d, snapshot) for d in PANEL_POWER_SENSORS]
-    entities.extend(power)
-    _enable_feedthrough_power(coordinator.hass, power)
+    entities.extend(SpanPanelPowerSensor(coordinator, d, snapshot) for d in PANEL_POWER_SENSORS)
 
     # Add panel energy sensors
     # Filter out net energy sensors if disabled
