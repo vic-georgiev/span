@@ -39,7 +39,8 @@ class PanelHistory:
         self.model = site.model
         stream = backend.CloudBackend(
             TOKEN_STORE,
-            str(uuid.uuid4()),  # a device of its own, so Home Assistant's channel is left alone
+            # A device of its own, so Home Assistant's channel is left alone.
+            str(uuid.uuid5(uuid.NAMESPACE_URL, f"span-energy/{site.site_id}")),
             user_id=cloud_auth.user_id_from_token(cloud_auth.access_token_from_store(TOKEN_STORE)),
             site_id=site.site_id,
         )

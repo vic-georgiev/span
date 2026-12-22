@@ -9,6 +9,7 @@ from typing import Any, NamedTuple
 
 import asyncpg
 
+HOST = "192.168.1.10"
 SCHEMA = Path(__file__).with_name("schema.sql")
 
 
@@ -30,10 +31,10 @@ class Store:
         self._db = pool
 
     @classmethod
-    async def open(cls, host: str = "192.168.1.10") -> Store:
+    async def open(cls) -> Store:
         """Connect, and create the tables where they are missing."""
         db = await asyncpg.create_pool(
-            host=host, user="energy", database="energy", timeout=15, min_size=1, max_size=4
+            host=HOST, user="energy", database="energy", timeout=15, min_size=1, max_size=4
         )
         await db.execute(SCHEMA.read_text())
         return cls(db)
