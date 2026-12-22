@@ -44,7 +44,7 @@ from span_client.cloud_pb import ProtoError, iter_fields
 from span_client.cloud_telemetry import decode_frame
 
 PANELS = {"MAIN 40": "192.0.2.52", "MAIN 16": "192.0.2.51"}
-HA_URL = "http://192.0.2.15:8123"
+HA_URL = "http://192.0.2.15"
 HA_STATUS = (
     "binary_sensor.utility_wall_span_panel_panel_status",
     "binary_sensor.laundry_room_span_panel_16_panel_status",
