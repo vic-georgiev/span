@@ -34,6 +34,9 @@ MERGE_S = 3.0
 # A longer silence between meter messages starts a new publish cycle.
 BURST_GAP_S = 0.2
 LAG_BIN_S = 0.1
+# A frame's resolution field, and its value on a one-second reading. Other values are
+# averages over a minute or longer, labelled with the start of that window.
+RESOLUTION, ONE_SECOND = "16.3.3.4", 2
 
 
 # --- pure functions ------------------------------------------------------------------
@@ -192,6 +195,11 @@ def clock_offset(ntp: Series, at: float) -> float:
     return o0 + (o1 - o0) * (at - t0) / (t1 - t0)
 
 
+def one_second(frame: dict[str, Any]) -> bool:
+    """Whether a cloud frame carries one-second readings and their time."""
+    return bool(frame["epoch_ms"]) and [RESOLUTION, ONE_SECOND] in frame["n"]
+
+
 # --- a capture, as series ------------------------------------------------------------
 
 
@@ -223,7 +231,7 @@ class Capture:
                 self._add_local(r, at, last)
             elif r["k"] == "cloud":
                 self.frames[r["panel"]].append(r)
-                if r["epoch_ms"]:
+                if one_second(r):
                     for label, watts in r["w"].items():
                         self.cloud[r["panel"], label].append((r["epoch_ms"] / 1000, watts))
             elif r["k"] == "mark":
@@ -284,8 +292,8 @@ def show(name: str, values: Sequence[float], unit: str = "ms", scale: float = 10
 
 
 def power_frames(capture: Capture, panel: str) -> list[dict[str, Any]]:
-    """Return the panel's frames that carry readings and a time."""
-    return [f for f in capture.frames[panel] if f["kind"] == "power" and f["epoch_ms"]]
+    """Return the panel's one-second frames."""
+    return [f for f in capture.frames[panel] if one_second(f)]
 
 
 def report_epoch(capture: Capture, panel: str) -> None:
