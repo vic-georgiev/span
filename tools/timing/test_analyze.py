@@ -23,6 +23,7 @@ from analyze import (
     report,
     steps,
 )
+from calibrate import burst_delay, change_lag, meter_offsets, signal
 from capture import (
     HA_STATUS,
     CloudPanel,
@@ -208,7 +209,7 @@ def _made_up_capture() -> list[dict]:
                     "kind": "power",
                     "w": lugs | circuit,
                     "flows": {},
-                    "n": [["16.3.1", 1]],
+                    "n": [["16.3.3.4", 2]],
                 }
             )
             for i, (label, value) in enumerate((lugs | circuit).items()):
@@ -249,6 +250,44 @@ def test_panels_agree_on_cloud_time_and_differ_by_their_delays_locally(made_up: 
     lags = cross_panel(made_up)
     assert {round(lag, 2) for _, lag in lags["cloud time"]} == {0.0}
     assert {round(lag, 1) for _, lag in lags["local arrival"]} == {0.5}
+
+
+def test_averages_over_a_minute_are_left_out(made_up: Capture) -> None:
+    average = {
+        "k": "cloud",
+        "panel": "MAIN 40",
+        "wall": int((EPOCH + 75) * 1e9),
+        "ably_ms": None,
+        "epoch_ms": int(EPOCH * 1000),
+        "kind": "power",
+        "w": {"lugs:upstream": 1.0},
+        "flows": {},
+        "n": [["16.3.3.4", 3]],
+    }
+    capture = Capture([*_made_up_capture(), average])
+    assert capture.cloud == made_up.cloud
+
+
+def test_a_short_burst_finds_the_delay(made_up: Capture) -> None:
+    key = ("MAIN 16", "lugs:upstream")
+    cloud = [s for s in made_up.cloud[key] if 100 <= s[0] - EPOCH < 130]
+    assert burst_delay([cloud], [made_up.local[key]], 0.051) == pytest.approx(1.3, abs=0.02)
+    assert burst_delay([[]], [made_up.local[key]], 0.051) is None
+
+
+def test_change_lag_finds_which_meter_trails() -> None:
+    rng = random.Random(5)
+    load = [(float(t), rng.uniform(0, 30)) for t in range(60)]
+    late = [(t + 0.95, v) for t, v in load]
+    lag, r = change_lag(signal(load), signal(late), 10, 30)
+    assert (round(lag, 2), round(r, 2)) == (0.95, 1.0)
+    assert change_lag(signal(late), signal(load), 10, 30)[0] == pytest.approx(-0.95)
+
+
+def test_meter_offset_needs_no_cloud(made_up: Capture) -> None:
+    records = [r for r in _made_up_capture() if r["k"] != "cloud"]
+    windows = meter_offsets(Capture(records), 30)["MAIN 16 main meter after MAIN 40 feed-through"]
+    assert {round(lag, 1) for _, lag, _ in windows} == {0.5}
 
 
 def test_unrelated_streams_give_no_delay(made_up: Capture) -> None:

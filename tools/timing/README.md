@@ -31,7 +31,11 @@ times, and no serials, names, ids or tokens.
 
 ```bash
 uv run --no-sync --with matplotlib python tools/timing/analyze.py tools/timing/captures/FILE.jsonl
+uv run --no-sync --with matplotlib python tools/timing/calibrate.py tools/timing/captures/FILE.jsonl
 ```
+
+`calibrate.py` tests how well a short cloud burst gives each panel's delay, and how well
+local load changes give the offset between the two panels' meters.
 
 ## Tests
 
