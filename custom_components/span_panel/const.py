@@ -28,6 +28,9 @@ CONF_HTTPS_PORT = "https_port"
 CONF_PANEL_CA_PEM = "panel_ca_pem"
 CONF_PANEL_SERIAL = "panel_serial"
 CONF_REGISTERED_FQDN = "registered_fqdn"
+# The host discovery moved the entry off, which it returns to once the panel
+# answers there again. Absent or empty while the entry is where the user put it.
+CONF_CONFIGURED_HOST = "configured_host"
 
 DEFAULT_HTTPS_PORT = 443
 """Where the panel serves TLS. Configurable for the same reason `http_port` is:

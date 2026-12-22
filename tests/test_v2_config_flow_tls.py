@@ -29,7 +29,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
-from span_panel_api import DetectionResult, V2AuthResponse, V2StatusInfo
+from span_panel_api import DetectionResult, V2AuthResponse, V2StatusInfo, detect_api_version
 
 from custom_components.span_panel.config_flow_validation import LeafVerdict, async_leaf_verdict
 from custom_components.span_panel.const import (
@@ -125,7 +125,21 @@ def _plaintext_bootstrap_stubbed(panel: Panel) -> Iterator[None]:
     The CA fetch is plain HTTP and the probe answers over it, so neither is what
     these tests are about. Everything downstream of them — context building,
     hostname verification, the handshake — runs for real against the listener.
+    A probe under a pin is one of those, and nothing answers at `PANEL_ADDRESS`.
     """
+
+    async def _detect(host: str, **kwargs: Any) -> DetectionResult:
+        if host == PANEL_ADDRESS:
+            return DetectionResult(api_version="v1", probe_failed=True)
+        if kwargs.get("ssl_context") is not None:
+            return await detect_api_version(host, **kwargs)
+        return DetectionResult(
+            api_version="v2",
+            status_info=V2StatusInfo(
+                serial_number=PANEL_SERIAL, firmware_version="2.0.0-synthetic"
+            ),
+        )
+
     with (
         patch(
             "custom_components.span_panel.config_flow.validate_host",
@@ -133,14 +147,7 @@ def _plaintext_bootstrap_stubbed(panel: Panel) -> Iterator[None]:
         ),
         patch(
             "custom_components.span_panel.config_flow.detect_api_version",
-            new=AsyncMock(
-                return_value=DetectionResult(
-                    api_version="v2",
-                    status_info=V2StatusInfo(
-                        serial_number=PANEL_SERIAL, firmware_version="2.0.0-synthetic"
-                    ),
-                )
-            ),
+            new=AsyncMock(side_effect=_detect),
         ),
         patch(
             "custom_components.span_panel.config_flow.async_fetch_panel_ca",
@@ -903,8 +910,8 @@ async def test_reconfigure_refuses_a_name_the_pinned_certificate_does_not_cover(
 # ---------- Case C: an already-configured entry follows a host only under its pin ----------
 
 #: Where the pinned entry already reaches its panel. RFC 5737 TEST-NET-1, so
-#: nothing routes there: the guard is about the *candidate* host, and the host
-#: the entry already holds is never dialled.
+#: nothing routes there: the guard is about the *candidate* host, and the panel
+#: has left the one the entry holds.
 PANEL_ADDRESS = "192.0.2.10"
 
 
@@ -1024,6 +1031,34 @@ async def test_zeroconf_still_moves_an_unpinned_entry(hass: HomeAssistant, panel
     assert result["type"] == FlowResultType.ABORT, result
     assert result["reason"] == "already_configured"
     assert entry.data[CONF_HOST] == PANEL_LOOPBACK
+
+
+@pytest.mark.parametrize("held_by_the_panel", [True, False])
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.asyncio
+async def test_zeroconf_leaves_a_pinned_entry_only_where_its_pin_still_validates(
+    hass: HomeAssistant, panel: Panel, held_by_the_panel: bool
+) -> None:
+    """The host an entry has is kept on the pin's word, not on a serial anyone can answer.
+
+    The listener answers with this panel's serial either way. Under another
+    authority it is not the panel, so the entry may follow the announcement.
+    """
+    entry = _entry_at_loopback_on_ports(
+        hass, panel.ca_pem if held_by_the_panel else unrelated_ca_pem(), panel.port
+    )
+    elsewhere = "192.0.2.11"
+
+    with (
+        _plaintext_bootstrap_stubbed(panel),
+        patch(
+            "custom_components.span_panel.config_flow.async_leaf_verdict",
+            new=AsyncMock(return_value=LeafVerdict.TRUSTED),
+        ),
+    ):
+        await _announce_from(hass, elsewhere, {"httpPort": str(STORED_HTTP_PORT)})
+
+    assert entry.data[CONF_HOST] == (PANEL_LOOPBACK if held_by_the_panel else elsewhere)
 
 
 # ---------- Case C': the same host, new ports ----------

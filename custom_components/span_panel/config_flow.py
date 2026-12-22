@@ -78,6 +78,7 @@ from .config_flow_validation import (
 from .const import (
     API_VERSION_CLOUD,
     CONF_API_VERSION,
+    CONF_CONFIGURED_HOST,
     CONF_EBUS_BROKER_HOST,
     CONF_EBUS_BROKER_PASSWORD,
     CONF_EBUS_BROKER_PORT,
@@ -272,6 +273,8 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         """Initialize the config flow."""
         self.trigger_flow_type: TriggerFlowType | None = None
         self.host: str | None = None
+        # Every address the announcement this flow began with lists.
+        self._announced_addresses: list[str] = []
         self.serial_number: str | None = None
         self.access_token: str | None = None
         self.power_display_precision: int = 0
@@ -465,7 +468,12 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         listener's, and is the reload of an entry that is not set up. Asked for
         after the write, and for an unchanged entry too, as Home Assistant's
         default does.
+
+        Only reconfigure finishes here, and the host it writes is the user's
+        choice, so an earlier one that discovery had moved off is forgotten.
         """
+        if entry.data.get(CONF_CONFIGURED_HOST):
+            data_updates = {**data_updates, CONF_CONFIGURED_HOST: ""}
         result = self.async_update_and_abort(entry, data_updates=data_updates)
         async_request_reload(self.hass, entry.entry_id)
         return result
@@ -495,8 +503,19 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         that nothing moved. The HTTPS port only where something authoritative
         named one -- an announcement's `httpsPort`; this flow's default is not a
         statement about where the panel serves.
+
+        A host that discovery moves is remembered as the configured one, so that
+        `_async_host_update` can return to it. One the user typed replaces it.
         """
         updates: dict[str, Any] = {CONF_HOST: self.host}
+        stored = entry.data.get(CONF_HOST)
+        if self.host != stored:
+            remembered = entry.data.get(CONF_CONFIGURED_HOST)
+            configured = remembered or stored
+            if self.source == config_entries.SOURCE_ZEROCONF and self.host != configured:
+                updates[CONF_CONFIGURED_HOST] = configured
+            elif remembered:
+                updates[CONF_CONFIGURED_HOST] = ""
         if self._http_port != as_port(entry.data.get(CONF_HTTP_PORT), 80):
             updates[CONF_HTTP_PORT] = self._http_port
         stored_tls_port = as_port(entry.data.get(CONF_HTTPS_PORT), DEFAULT_HTTPS_PORT)
@@ -504,8 +523,37 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
             updates[CONF_HTTPS_PORT] = self._https_port
         return updates
 
+    async def _async_panel_answers_at(self, entry: config_entries.ConfigEntry, host: str) -> bool:
+        """Return whether the entry's own panel answers at `host`, on the ports the entry uses.
+
+        Asked over the entry's own transport, so a pinned entry's answer also
+        had to come with a certificate its anchor validates for `host`. A host
+        or port no request can be made to is one the panel does not answer at.
+        """
+        try:
+            transport = panel_rest_transport(self.hass, entry.data, allow_plaintext_fallback=False)
+            detection = await detect_api_version(
+                host,
+                port=transport.port,
+                httpx_client=transport.httpx_client,
+                ssl_context=transport.ssl_context,
+            )
+        except (PanelCaUnusableError, ValueError, httpx.InvalidURL):
+            return False
+        return (
+            detection.status_info is not None
+            and detection.status_info.serial_number == entry.unique_id
+        )
+
     async def _async_host_update(self) -> dict[str, Any] | None:
         """Return the update the already-configured abort should carry, or None.
+
+        A panel can hold two addresses, wired and Wi-Fi, and announces them in
+        whichever order they were last updated. So an announcement moves an
+        entry off its host only when it does not list that host and the panel
+        no longer answers there. The host the user configured is remembered
+        across such a move, and the first later announcement to find the panel
+        answering there again moves the entry back.
 
         The abort that follows is also how an entry follows its panel: a new
         DHCP lease, or ports an emulator reallocated on restart, a
@@ -557,6 +605,16 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         )
         if entry is None:
             return {CONF_HOST: host}
+        stored = entry.data.get(CONF_HOST)
+        if self.source == config_entries.SOURCE_ZEROCONF and stored:
+            configured = entry.data.get(CONF_CONFIGURED_HOST)
+            if configured and await self._async_panel_answers_at(entry, configured):
+                return {CONF_HOST: configured, CONF_CONFIGURED_HOST: ""}
+            if stored in self._announced_addresses:
+                # The host stays; ports the announcement moved are still followed.
+                host = self.host = stored
+            elif await self._async_panel_answers_at(entry, stored):
+                return None
         updates = self._found_at(entry)
         if updates.keys() == {CONF_HOST} and entry.data.get(CONF_HOST) == host:
             # Found exactly where the entry already points: nothing would move,
@@ -745,14 +803,17 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         )
         return {CONF_HOST: host, CONF_EBUS_BROKER_HOST: host}
 
-    def _async_real_panel_configured_at(self, host: str, http_port: int) -> bool:
-        """Whether this is a real panel's announcement from an address an entry already has.
+    def _async_real_panel_configured_at(self, addresses: list[str], http_port: int) -> bool:
+        """Whether this is a real panel's announcement listing the address its entry has.
 
         The one shape in which an address can stand in for a serial. A real
         SPAN panel's entry stores no HTTP port -- setup writes the key only
-        where it is not 80 -- and one panel holds one address, so an
-        announcement on 80 from that host is that panel. It matches whether the
-        entry is loaded or not, exactly as it always has.
+        where it is not 80 -- and no two panels hold one address, so an
+        announcement on 80 that lists that host is that panel. It matches
+        whether the entry is loaded or not, exactly as it always has.
+
+        An entry that discovery moved off its configured host is not matched
+        either: its announcements are what return it there.
 
         An entry that stores a port, an explicit 80 included, is not that shape
         and is not matched: the Supervisor route always writes the port, and an
@@ -775,8 +836,9 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         if http_port != 80:
             return False
         return any(
-            entry.data.get(CONF_HOST) == host
+            entry.data.get(CONF_HOST) in addresses
             and port_or_none(entry.data.get(CONF_HTTP_PORT)) is None
+            and not entry.data.get(CONF_CONFIGURED_HOST)
             for entry in self._async_current_entries(include_ignore=False)
         )
 
@@ -798,22 +860,24 @@ class SpanPanelConfigFlow(CloudFlowSteps, FeedSteps, config_entries.ConfigFlow):
         work, the second by keeping one probe per host and port in flight.
         Every other announcement, a moved panel's included, reaches the probe
         and is caught by the serial check in `ensure_not_already_configured`.
-        There `_async_host_update` decides whether its entry may follow it: a
-        pinned entry takes the new host and ports only once the HTTPS port it
-        would use -- the announced one, or the stored one where the
-        announcement publishes none -- serves a certificate its anchor
-        validates.
+        There `_async_host_update` decides whether its entry should follow it,
+        which it does only once the panel has left the host the entry has, and
+        whether it may: a pinned entry takes the new host and ports only once
+        the HTTPS port it would use -- the announced one, or the stored one
+        where the announcement publishes none -- serves a certificate its
+        anchor validates.
         """
         host = discovery_info.host
+        self._announced_addresses = discovery_info.addresses
         # Read before the probe because the checks below need it. A malformed
         # value is port 80, as an absent one is; see `_discovered_port`.
         props = discovery_info.properties or {}
         discovered_http_port = _discovered_port(props, "httpPort", "httpport")
         http_port = 80 if discovered_http_port is None else discovered_http_port
 
-        # Do not probe a real panel re-announcing from the address its entry
-        # has: every such announcement ends here, request-free.
-        if self._async_real_panel_configured_at(host, http_port):
+        # Do not probe a real panel re-announcing the address its entry has:
+        # every such announcement ends here, request-free.
+        if self._async_real_panel_configured_at(self._announced_addresses, http_port):
             return self.async_abort(reason="already_configured")
 
         # Do not probe device if it is not an ipv4 address

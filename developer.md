@@ -1024,6 +1024,10 @@ A pinned entry only follows a discovered host, or new ports on the host it has, 
 validates — `async_step_zeroconf` and the by-hand re-add both go through that check, because the serial they match on comes from an unauthenticated endpoint
 anything on the LAN can answer.
 
+A zeroconf announcement is also held to whether the panel has moved at all, because a panel on both Ethernet and Wi-Fi announces two addresses in changing
+order. The entry keeps its host while the announcement lists it or the panel still answers there, and otherwise follows, recording the host it left as
+`configured_host`. A later announcement returns it there as soon as the panel answers at that host again. Reconfigure and a by-hand re-add clear the record.
+
 `async_step_hassio` deliberately does not hold its **ports** to that check. A Supervisor discovery arrives over the authenticated Supervisor API from an add-on
 the user installed, and add-ons legitimately reallocate their own ports across restarts, so holding the ports to the stored values would freeze the entry
 against its own add-on.

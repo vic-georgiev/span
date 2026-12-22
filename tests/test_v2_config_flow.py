@@ -51,6 +51,7 @@ from custom_components.span_panel.config_flow_validation import (
 )
 from custom_components.span_panel.const import (
     CONF_API_VERSION,
+    CONF_CONFIGURED_HOST,
     CONF_EBUS_BROKER_HOST,
     CONF_EBUS_BROKER_PASSWORD,
     CONF_EBUS_BROKER_PORT,
@@ -2754,6 +2755,183 @@ async def test_zeroconf_recognises_a_configured_panel_on_a_new_port_by_its_seria
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
     assert entry.data[CONF_HOST] == SHARED_HOST
     assert entry.data[CONF_HTTP_PORT] == 8083
+
+
+# ---------- zeroconf: one panel at two addresses ----------
+
+#: The address the user configured, and a second one the same panel holds.
+WIRED = "198.51.100.40"
+WIFI = "203.0.113.40"
+
+
+def _entry_at(hass: HomeAssistant, host: str, **data: object) -> MockConfigEntry:
+    """Add an unpinned entry for `SERIAL_A` at `host`, holding `data` as well."""
+    entry = MockConfigEntry(
+        version=CURRENT_CONFIG_VERSION,
+        minor_version=CURRENT_CONFIG_MINOR_VERSION,
+        domain=DOMAIN,
+        title="Span Panel",
+        data={
+            CONF_HOST: host,
+            CONF_ACCESS_TOKEN: "existing-token",
+            CONF_API_VERSION: "v2",
+            **data,
+        },
+        source=config_entries.SOURCE_USER,
+        options={},
+        unique_id=SERIAL_A,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def _announce(
+    hass: HomeAssistant,
+    addresses: list[str],
+    answering: dict[str, str],
+    properties: dict[str, str] | None = None,
+) -> AsyncMock:
+    """Announce `addresses`, most recent first, while `answering` maps hosts to serials.
+
+    Returns the probe, for a test that counts requests.
+    """
+
+    async def _detect(host: str, **_: object) -> DetectionResult:
+        if host in answering:
+            return _status(answering[host])
+        return DetectionResult(api_version="v1", probe_failed=True)
+
+    ips = [ipaddress.IPv4Address(address) for address in addresses]
+    with (
+        patch(
+            "custom_components.span_panel.config_flow.detect_api_version",
+            new=AsyncMock(side_effect=_detect),
+        ) as detect,
+        patch.object(hass.config_entries, "async_schedule_reload"),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_ZEROCONF},
+            data=ZeroconfServiceInfo(
+                ip_address=ips[0],
+                ip_addresses=ips,
+                hostname="span-panel.local.",
+                name="SPAN Panel._ebus._tcp.local.",
+                port=8883,
+                properties=properties or {},
+                type="_ebus._tcp.local.",
+            ),
+        )
+    assert result["type"] == FlowResultType.ABORT, result
+    assert result["reason"] == "already_configured"
+    return detect
+
+
+@pytest.mark.parametrize(
+    "announcements",
+    [
+        pytest.param([[WIFI, WIRED], [WIRED, WIFI]], id="both-addresses-listed"),
+        pytest.param([[WIFI], [WIRED]], id="one-address-at-a-time"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_zeroconf_leaves_an_entry_alone_while_its_panel_alternates_addresses(
+    hass: HomeAssistant, announcements: list[list[str]]
+) -> None:
+    """A panel holding two addresses keeps its entry on the configured one.
+
+    Each announcement leads with whichever address was updated last. Following
+    that rewrote the entry, and so reloaded it, every time the order changed.
+    """
+    entry = _entry_at(hass, WIRED)
+    before = dict(entry.data)
+
+    for addresses in announcements * 2:
+        await _announce(hass, addresses, {WIRED: SERIAL_A, WIFI: SERIAL_A})
+        assert dict(entry.data) == before
+
+
+@pytest.mark.asyncio
+async def test_zeroconf_reads_a_listed_configured_address_without_a_request(
+    hass: HomeAssistant,
+) -> None:
+    """A real panel listing its entry's address costs no probe, whichever it leads with."""
+    _entry_at(hass, WIRED)
+
+    detect = await _announce(hass, [WIFI, WIRED], {WIFI: SERIAL_A})
+
+    detect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_zeroconf_returns_an_entry_to_its_configured_address_after_an_outage(
+    hass: HomeAssistant,
+) -> None:
+    """A wired outage moves the entry to Wi-Fi only until the wired address answers again."""
+    entry = _entry_at(hass, WIRED)
+
+    await _announce(hass, [WIFI], {WIFI: SERIAL_A})
+    assert entry.data[CONF_HOST] == WIFI
+    assert entry.data[CONF_CONFIGURED_HOST] == WIRED
+
+    # Listed again but not answering yet: going back would lose the panel.
+    await _announce(hass, [WIFI, WIRED], {WIFI: SERIAL_A})
+    assert entry.data[CONF_HOST] == WIFI
+
+    # The wired address answers, though this announcement does not list it.
+    await _announce(hass, [WIFI], {WIFI: SERIAL_A, WIRED: SERIAL_A})
+    assert entry.data[CONF_HOST] == WIRED
+    assert not entry.data[CONF_CONFIGURED_HOST]
+
+
+@pytest.mark.asyncio
+async def test_zeroconf_follows_a_lease_whose_old_address_went_to_another_panel(
+    hass: HomeAssistant,
+) -> None:
+    """An answer at the old address keeps the entry there only with the entry's serial."""
+    entry = _entry_at(hass, WIRED)
+
+    for _ in range(2):
+        await _announce(hass, [WIFI], {WIFI: SERIAL_A, WIRED: SERIAL_B})
+        assert entry.data[CONF_HOST] == WIFI
+
+
+@pytest.mark.asyncio
+async def test_zeroconf_follows_new_ports_without_leaving_the_configured_address(
+    hass: HomeAssistant,
+) -> None:
+    """A port that moves is followed on the host the entry has, not the one listed first."""
+    entry = _entry_at(hass, WIRED, **{CONF_HTTP_PORT: 8081})
+
+    await _announce(hass, [WIFI, WIRED], {WIFI: SERIAL_A, WIRED: SERIAL_A}, {"httpPort": "8083"})
+
+    assert entry.data[CONF_HOST] == WIRED
+    assert entry.data[CONF_HTTP_PORT] == 8083
+
+
+@pytest.mark.asyncio
+async def test_reconfigure_replaces_the_address_discovery_would_return_to(
+    hass: HomeAssistant,
+) -> None:
+    """The address a user sets is the configured one, whatever was configured before."""
+    entry = _entry_at(hass, WIFI, **{CONF_CONFIGURED_HOST: WIRED})
+    chosen = "198.51.100.41"
+
+    with (
+        patch(
+            "custom_components.span_panel.config_flow.detect_api_version",
+            new=AsyncMock(return_value=_status(SERIAL_A)),
+        ),
+        patch.object(hass.config_entries, "async_schedule_reload"),
+    ):
+        result = await entry.start_reconfigure_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_HOST: chosen}
+        )
+    assert result["reason"] == "reconfigure_successful", result
+
+    await _announce(hass, [WIFI, chosen], dict.fromkeys((WIFI, WIRED, chosen), SERIAL_A))
+    assert entry.data[CONF_HOST] == chosen
 
 
 @pytest.mark.asyncio
