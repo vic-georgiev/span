@@ -2,9 +2,9 @@
 
 CREATE TABLE IF NOT EXISTS series (
     id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    source   text NOT NULL,       -- who measured it, e.g. 'span_cloud'
-    device   text NOT NULL,       -- 'MAIN 40', 'MAIN 16'
-    quantity text NOT NULL,       -- 'circuit-21', 'grid', 'solar_to_home'
+    source   text NOT NULL,       -- who measured it: 'span_cloud', 'opower'
+    device   text NOT NULL,       -- 'MAIN 40', 'MAIN 16', 'SMUD', 'PG&E'
+    quantity text NOT NULL,       -- 'circuit-21', 'grid', 'solar_to_home', 'gas'
     name     text,                -- the circuit's name in the SPAN app
     spaces   smallint[],          -- its breaker spaces
     UNIQUE (source, device, quantity)
